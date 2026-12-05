@@ -103,7 +103,7 @@ where it left off. No manual cleanup is needed; use `--refresh` only when you
 want to rebuild the cache from scratch.
 
 `--resume-key` is only needed for the `resumeKey` fallback path (used when the
-server does not support pagination): if a fallback run fails mid-way, add the
+server does not support pagination): if a fallback run stops mid-way, use the
 `--resume-key` option that the tool logs to the same command.
 
 ---

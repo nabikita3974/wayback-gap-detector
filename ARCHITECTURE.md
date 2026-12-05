@@ -55,7 +55,7 @@ flowchart TD
 
 | Table | Definition | Purpose |
 |---|---|---|
-| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Rebuilt automatically when parameters differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the resumeKey of the request that failed, which `--resume-key` must match. |
+| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Rebuilt automatically when parameters differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request to retry after a failure or interruption, which `--resume-key` must match. |
 | `archived` | `(key TEXT PRIMARY KEY) WITHOUT ROWID` | Set of surt keys only (`original` is not stored) |
 | `pages_done` | `(page INTEGER PRIMARY KEY)` | Fetched page numbers, used to resume an interrupted fetch |
 
@@ -123,3 +123,12 @@ between retries end at once, and a request already in progress finishes and its 
 `ensure_archived_db` needs no extra handling: when an exception leaves its
 `for` loop (for example Ctrl+C during `insert_urls`), CPython closes the
 generator, which stops the work the same way.
+
+### Stopping a sequential fetch
+
+The generator and consumer share the current request key. On interruption,
+rows already processed by the consumer are stored before that key is saved.
+Resuming retries the interrupted response, so any rows not yet processed are
+fetched again; cached keys deduplicate the rows already stored. A checkpoint
+is never advanced to a response's next key while that response is still being
+processed.

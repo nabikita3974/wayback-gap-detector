@@ -14,6 +14,7 @@ import contextlib
 import gc
 import io
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -4196,3 +4197,176 @@ def test_cache_connection_failure_is_contextual(tmp_path):
         open_db(str(tmp_path))
     assert str(tmp_path) in str(caught.value)
     assert isinstance(caught.value.__cause__, sqlite3.Error)
+
+
+@pytest.mark.parametrize("stage", ["request", "normalize", "insert"])
+@pytest.mark.parametrize("manual", [False, True])
+def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
+    tmp_path, monkeypatch, stage, manual
+):
+    cache = str(tmp_path / "cache.db")
+    urls = [f"https://example.com/{letter}" for letter in "abcd"]
+    if manual:
+        conn = open_db(cache)
+        write_meta(
+            conn,
+            {
+                **expected_meta(TARGET, {}, None),
+                "completed": "0",
+                "mode": "resumekey",
+                "resumekey_v": RESUMEKEY_FETCH_VERSION,
+                "resume_key": "KEY1",
+            },
+        )
+        insert_urls(conn, [normalize_key(urls[0])])
+        conn.close()
+    interrupted = False
+    requests_seen = []
+
+    def request(_session, _url, params, _headers, **_kwargs):
+        nonlocal interrupted
+        if "showNumPages" in params:
+            return _json_response(0)
+        key = params.get("resumeKey")
+        requests_seen.append(key)
+        if stage == "request" and key == "KEY2" and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        chunks = {
+            None: [[urls[0]], [], ["KEY1"]],
+            "KEY1": [[urls[1]], [urls[2]], [], ["KEY2"]],
+            "KEY2": [[urls[3]]],
+        }
+        return _json_response(chunks[key])
+
+    normalize = waygap._try_normalize_key
+
+    def normalize_row(url, options, context):
+        nonlocal interrupted
+        if stage == "normalize" and url == urls[2] and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        return normalize(url, options, context)
+
+    insert = waygap.insert_urls
+
+    def store(conn, keys):
+        nonlocal interrupted
+        if stage == "insert" and normalize_key(urls[1]) in keys and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        return insert(conn, keys)
+
+    monkeypatch.setattr(waygap, "_get_with_retries", request)
+    monkeypatch.setattr(waygap, "_try_normalize_key", normalize_row)
+    monkeypatch.setattr(waygap, "insert_urls", store)
+    monkeypatch.setattr(waygap, "INSERT_CHUNK_SIZE", 1 if stage == "insert" else 100)
+    with pytest.raises(KeyboardInterrupt):
+        ensure_archived_db(TARGET, cache, initial_resume_key="KEY1" if manual else None)
+    checkpoint = "KEY2" if stage == "request" else "KEY1"
+    with sqlite3.connect(cache) as conn:
+        meta = read_meta(conn)
+        assert meta.get("resume_key") == checkpoint
+        assert meta["completed"] == "0"
+        assert "built_at" not in meta
+    requests_seen.clear()
+    ensure_archived_db(TARGET, cache, initial_resume_key=checkpoint)
+    assert requests_seen[0] == checkpoint
+    with sqlite3.connect(cache) as conn:
+        assert count_archived(conn) == 4
+        assert read_meta(conn)["completed"] == "1"
+
+
+@pytest.mark.parametrize("option", ["normal", "refresh", "no_cache", "first_request"])
+def test_cli_resumekey_interrupt_hint_matches_saved_checkpoint(
+    tmp_path, monkeypatch, caplog, option
+):
+    cache = tmp_path / "cache.db"
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("https://example.com/a\n", encoding="utf-8")
+
+    def request(_session, _url, params, _headers, **_kwargs):
+        if "showNumPages" in params:
+            return _json_response(0)
+        if option == "first_request" or params.get("resumeKey") == "KEY1":
+            raise KeyboardInterrupt
+        return _json_response([["https://example.com/a"], [], ["KEY1"]])
+
+    args = ["waygap.py", TARGET, "--input", str(input_file), "--cache", str(cache)]
+    if option in ("refresh", "no_cache"):
+        args.append("--" + option.replace("_", "-"))
+    monkeypatch.setattr(waygap, "_get_with_retries", request)
+    monkeypatch.setattr("sys.argv", args)
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert main() == 130
+    text = caplog.text.lower()
+    if option in ("normal", "refresh"):
+        assert "--resume-key key1" in text
+        if option == "refresh":
+            assert "remove --refresh" in text
+    else:
+        assert "--resume-key" not in text
+        assert "start from the beginning" in text
+    if option != "no_cache":
+        with sqlite3.connect(cache) as conn:
+            assert read_meta(conn).get("resume_key") == (
+                None if option == "first_request" else "KEY1"
+            )
+    else:
+        assert not cache.exists()
+
+
+@pytest.mark.parametrize(
+    "failure", ["flush", "metadata", "flush_interrupt", "metadata_interrupt"]
+)
+def test_resumekey_interrupt_does_not_hint_after_checkpoint_write_failure(
+    tmp_path, monkeypatch, caplog, failure
+):
+    cache = tmp_path / "cache.db"
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("https://example.com/a\n", encoding="utf-8")
+
+    def request(_session, _url, params, _headers, **_kwargs):
+        if "showNumPages" in params:
+            return _json_response(0)
+        if params.get("resumeKey") == "KEY1":
+            raise KeyboardInterrupt
+        return _json_response([["https://example.com/a"], [], ["KEY1"]])
+
+    original_meta = waygap.write_meta
+
+    def write_checkpoint(conn, meta):
+        if "resume_key" in meta:
+            if failure == "metadata_interrupt":
+                raise KeyboardInterrupt
+            raise sqlite3.OperationalError("checkpoint write failed")
+        return original_meta(conn, meta)
+
+    monkeypatch.setattr(waygap, "_get_with_retries", request)
+    if failure in ("flush", "flush_interrupt"):
+        monkeypatch.setattr(
+            waygap,
+            "insert_urls",
+            MagicMock(
+                side_effect=(
+                    KeyboardInterrupt
+                    if failure == "flush_interrupt"
+                    else sqlite3.OperationalError("flush failed")
+                )
+            ),
+        )
+    else:
+        monkeypatch.setattr(waygap, "write_meta", write_checkpoint)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["waygap.py", TARGET, "--input", str(input_file), "--cache", str(cache)],
+    )
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert main() == (130 if failure.endswith("interrupt") else 1)
+    assert "  --resume-key" not in caplog.text
+    assert "To resume" not in caplog.text
+    if failure.endswith("interrupt"):
+        assert "start from the beginning" in caplog.text
+    with sqlite3.connect(cache) as conn:
+        assert "resume_key" not in read_meta(conn)
+        assert read_meta(conn)["completed"] == "0"
