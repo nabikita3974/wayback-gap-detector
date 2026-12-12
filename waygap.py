@@ -1287,8 +1287,8 @@ def _store_resumekey_rows(
     """Insert keys for rows from fetch_resumekey_rows().
 
     `saved_key` is the key already saved in the cache (the key a resumed
-    fetch started from), or None. Returns the number of rows inserted and the
-    last saved key.
+    fetch started from), or None. Returns the number of URLs in the cache,
+    including those stored before this fetch, and the last saved key.
 
     At the end of each response, stores the pending rows and then saves the
     response's next key as resume_key, in separate commits: a stop between
@@ -1301,31 +1301,41 @@ def _store_resumekey_rows(
     cannot lose it. A Ctrl+C during a key save carries the key before it,
     marked as saving_key, because the cache may hold either key.
     """
-    inserted = 0
+    archived_count = 0
     saving_key = False
     # Cleared only after a successful commit, so the flush on exit retries
     # rows whose save failed or was interrupted.
     batch: list[str] = []
-    with logging_redirect_tqdm(), tqdm(desc="Fetching (resumeKey)", unit="rec") as bar:
+    try:
+        # Counted inside the try, so that a stop here still gets the hint
+        # for the saved key.
+        archived_count = count_archived(conn)
+        with (
+            logging_redirect_tqdm(),
+            tqdm(
+                desc="Fetching (resumeKey)", unit="url", initial=archived_count
+            ) as bar,
+        ):
 
-        def flush() -> None:
-            nonlocal inserted
-            if batch:
-                insert_urls(conn, batch)
-                inserted += len(batch)
-                bar.update(len(batch))
-                batch.clear()
+            def flush() -> None:
+                nonlocal archived_count
+                if batch:
+                    changes_before = conn.total_changes
+                    insert_urls(conn, batch)
+                    added = conn.total_changes - changes_before
+                    archived_count += added
+                    bar.update(added)
+                    batch.clear()
 
-        def end_response(next_key: str) -> None:
-            nonlocal saved_key, saving_key
-            flush()
-            saving_key = True
-            write_meta(conn, {"resume_key": next_key})
-            saved_key = next_key
-            saving_key = False
+            def end_response(next_key: str) -> None:
+                nonlocal saved_key, saving_key
+                flush()
+                saving_key = True
+                write_meta(conn, {"resume_key": next_key})
+                saved_key = next_key
+                saving_key = False
 
-        progress.on_response_end = end_response
-        try:
+            progress.on_response_end = end_response
             try:
                 for row in rows:
                     if not isinstance(row, list) or not row:
@@ -1338,16 +1348,16 @@ def _store_resumekey_rows(
                         flush()
             finally:
                 flush()
-        except KeyboardInterrupt as error:
-            raise ResumeKeyInterrupted(saved_key, saving_key=saving_key) from error
-        except CDXAPIError as error:
-            error.resume_key = saved_key
-            error.in_resumekey_fetch = True
-            logger.error(f"Fetched rows stored ({inserted} records).")
-            raise
-        except sqlite3.Error as error:
-            raise _cache_error(cache_file, error, saved_key) from error
-    return inserted, saved_key
+    except KeyboardInterrupt as error:
+        raise ResumeKeyInterrupted(saved_key, saving_key=saving_key) from error
+    except CDXAPIError as error:
+        error.resume_key = saved_key
+        error.in_resumekey_fetch = True
+        logger.error(f"Fetched rows stored ({archived_count} unique URLs).")
+        raise
+    except sqlite3.Error as error:
+        raise _cache_error(cache_file, error, saved_key) from error
+    return archived_count, saved_key
 
 
 def _set_resumekey_completed(
@@ -1463,11 +1473,13 @@ def ensure_archived_db(
                 headers,
                 progress,
             )
-            inserted, saved_key = _store_resumekey_rows(
+            archived_count, saved_key = _store_resumekey_rows(
                 conn, cache_file, gen, key_opts, progress, saved_key
             )
             _set_resumekey_completed(conn, cache_file, saved_key)
-            logger.info(f"All chunks fetched successfully ({inserted} records total)")
+            logger.info(
+                f"All chunks fetched successfully ({archived_count} unique URLs)"
+            )
             return cache_file
 
         # Pagination path (primary).
@@ -1493,11 +1505,13 @@ def ensure_archived_db(
             gen = fetch_resumekey_rows(
                 target_url, None, limit, session, headers, progress
             )
-            inserted, saved_key = _store_resumekey_rows(
+            archived_count, saved_key = _store_resumekey_rows(
                 conn, cache_file, gen, key_opts, progress, None
             )
             _set_resumekey_completed(conn, cache_file, saved_key)
-            logger.info(f"All chunks fetched successfully ({inserted} records total)")
+            logger.info(
+                f"All chunks fetched successfully ({archived_count} unique URLs)"
+            )
             return cache_file
 
         # Page boundaries move when the server's index changes, so stored page

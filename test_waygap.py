@@ -2121,7 +2121,7 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(
             _error_messages(logs.records),
             [
-                "Fetched rows stored (1 records).",
+                "Fetched rows stored (1 unique URLs).",
                 "CDX API fetch error: CDX API fetch error (max retries reached): down",
                 "Failed at resumeKey=KEY1. Re-run the same command to resume.",
             ],
@@ -4863,7 +4863,7 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
             "truncated_json": "Invalid JSON response (max retries reached)",
         }[stop]
         expected = [
-            "Fetched rows stored (2 records).",
+            "Fetched rows stored (2 unique URLs).",
             f"CDX API fetch error: {problem}",
             f"Failed at resumeKey={server_key}. Re-run the same command to resume.",
         ]
@@ -5144,7 +5144,7 @@ _NON_REQUEST_ERROR_MESSAGES = {
     ),
     "first_dict": (0, "CDX API returned unexpected type: dict"),
     "resumed_repeated_key": (
-        2,
+        4,
         "resumeKey cycle detected (request side): KEY1. The fetch was aborted.",
     ),
 }
@@ -5189,7 +5189,7 @@ def test_resumekey_non_request_error_hints_kept_key(
         _, meta = _cache_state(cache)
         assert meta.get("resume_key") == "KEY1"
     assert _error_messages(caplog.records) == [
-        f"Fetched rows stored ({stored} records).",
+        f"Fetched rows stored ({stored} unique URLs).",
         message,
         hint,
     ]
@@ -5291,6 +5291,48 @@ def test_rerun_without_verified_key_starts_from_beginning(
     assert keys == {normalize_key(u) for u in ["http://example.com/old", _P[2]]}
     assert meta["completed"] == "1"
     assert meta["resumekey_v"] == RESUMEKEY_FETCH_VERSION
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_resumekey_progress_and_logs_count_unique_urls(
+    tmp_path, monkeypatch, caplog, resumed, fail
+):
+    cache = tmp_path / "cache.db"
+    if resumed:
+        _make_resumekey_cache(cache, "KEY1", _P[:2])
+    # Each HTTP 200 capture of a URL comes back as its own row.
+    after_key1 = [["original"], [_P[1]], [_P[2]], [_P[2]], [_P[2]], [_P[3]]]
+    responses: dict[str | None, object] = {
+        None: [["original"], [_P[0]], [_P[0]], [_P[1]], [], ["KEY1"]],
+        "KEY1": after_key1,
+    }
+    if fail:
+        responses["KEY1"] = [*after_key1, [], ["KEY2"]]
+        responses["KEY2"] = {"error": "unexpected"}
+    session = MagicMock()
+    session.get.side_effect = _resumekey_route(responses)
+    monkeypatch.setattr("requests.Session", MagicMock(return_value=session))
+
+    with (
+        patch("waygap.tqdm") as progress,
+        caplog.at_level(logging.INFO, logger="waygap"),
+    ):
+        if fail:
+            with pytest.raises(CDXAPIError):
+                ensure_archived_db(TARGET, str(cache))
+        else:
+            ensure_archived_db(TARGET, str(cache))
+
+    bar_options = progress.call_args.kwargs
+    bar = progress.return_value.__enter__.return_value
+    updates = sum(call.args[0] for call in bar.update.call_args_list)
+    assert bar_options.get("initial", 0) + updates == 4
+    assert bar_options["unit"] == "url"
+    if fail:
+        assert "Fetched rows stored (4 unique URLs)." in caplog.messages
+    else:
+        assert "All chunks fetched successfully (4 unique URLs)" in caplog.messages
 
 
 def test_pagination_cache_error_ignores_old_resume_key(tmp_path, monkeypatch, caplog):
