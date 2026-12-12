@@ -1681,6 +1681,7 @@ def main() -> int:
         # Without this, Python 3.14+ names the program after how it was launched,
         # which is "python.exe <path>" for the Windows console-script launcher.
         prog="waygap",
+        allow_abbrev=False,
         description="Wayback Gap Detector - Find URLs that have not been archived",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""

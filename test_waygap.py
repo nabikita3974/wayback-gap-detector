@@ -5302,3 +5302,70 @@ def test_other_errors_keep_2_retries(
         if f"{status} Client Error" in record.getMessage()
         for n in re.findall(r"\(attempt (\d+/\d+)\)", record.getMessage())
     ] == attempts
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--ref"],
+        ["--no-c"],
+        ["--work", "1"],
+        ["--lim", "10"],
+        ["--batch-s", "1"],
+        ["--resume-k", "KEY"],
+    ],
+)
+def test_long_option_prefixes_stop_before_cache_work(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], options: list[str]
+):
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("https://example.com/a\n", encoding="utf-8")
+    cache_file = tmp_path / "cache.db"
+    cache_file.write_bytes(b"existing cache")
+    output_file = tmp_path / "missing.txt"
+    arguments = [
+        "waygap",
+        "https://example.com/*",
+        "--input",
+        str(input_file),
+        "--cache",
+        str(cache_file),
+        "--output",
+        str(output_file),
+        *options,
+    ]
+    with (
+        patch("sys.argv", arguments),
+        patch(
+            "waygap.ensure_archived_db", side_effect=AssertionError("fetch started")
+        ) as fetch,
+        patch(
+            "waygap.tempfile.mkstemp",
+            side_effect=AssertionError("temporary cache created"),
+        ) as temporary,
+        pytest.raises(SystemExit) as caught,
+    ):
+        waygap.main()
+    assert caught.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+    fetch.assert_not_called()
+    temporary.assert_not_called()
+    assert cache_file.read_bytes() == b"existing cache"
+    assert not output_file.exists()
+
+
+@pytest.mark.parametrize("option", ["--refresh", "--no-cache"])
+def test_exact_cache_options_still_reach_fetch(tmp_path: Path, option: str):
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("https://example.com/a\n", encoding="utf-8")
+    with (
+        patch(
+            "sys.argv",
+            ["waygap", "https://example.com/*", "--input", str(input_file), option],
+        ),
+        patch(
+            "waygap.ensure_archived_db", side_effect=CacheError("offline stop")
+        ) as fetch,
+    ):
+        assert waygap.main() == 1
+    fetch.assert_called_once()
