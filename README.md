@@ -98,9 +98,10 @@ For unexpected errors, add `-v` to include a traceback for troubleshooting.
 
 ### Resume an interrupted fetch
 
-If a fetch stops partway, the progress so far is recorded in the cache
-database, so re-running the same command continues where it left off. Use
-`--refresh` only when you want to rebuild the cache from scratch.
+If a fetch stops partway, follow the message shown when it stops. Usually,
+re-running the same command continues where it left off, because the progress
+so far is recorded in the cache database. Use `--refresh` only when you want
+to rebuild the cache from scratch.
 
 ---
 
