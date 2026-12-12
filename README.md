@@ -66,7 +66,7 @@ For a list that spans several domains, split it into one input file per domain a
 | `--workers N` | `2` | Parallel page fetch workers (requests are capped at one every 2.5 s across all workers) |
 | `--batch-size N` | `500` | URL lookup batch size for DB scan |
 | `--output-archived [FILE]` | `archived.txt` | Also write archived URLs (the matched local input lines) to a file |
-| `--limit N` | `10000` | Maximum rows per request, for `resumeKey` sequential fetch only (pagination mode ignores it). Larger values can miss archived URLs on large targets |
+| `--limit N` | `100000` | Maximum rows per request, for `resumeKey` sequential fetch only (pagination mode ignores it). Larger values can be faster, but values that are too large can miss archived URLs (no misses found up to 500000) |
 | `--version` | — | Show the program version and exit |
 | `-v`, `--verbose` | — | Enable DEBUG-level logging |
 

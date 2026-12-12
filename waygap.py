@@ -78,10 +78,12 @@ DB_SCHEMA_VERSION = "1"
 # the beginning. Earlier versions could mark an incomplete resumeKey cache
 # as completed (including after an unchecked manual resume), versions up
 # to 3 dropped the row each resumeKey names at --limit response boundaries,
-# and versions up to 4 could miss rows where a long range has few rows to
-# return, so older completed resumeKey caches are fetched again.
+# versions up to 4 could miss rows where a long range has few rows to
+# return, and versions up to 5 sent no `limit` by default, which could miss
+# rows on large targets (see DEFAULT_LIMIT), so older completed resumeKey
+# caches are fetched again.
 # Not part of expected_meta(): pagination caches are not affected.
-RESUMEKEY_FETCH_VERSION = "5"
+RESUMEKEY_FETCH_VERSION = "6"
 LOOKUP_BATCH_SIZE = 500
 INSERT_CHUNK_SIZE = 10000
 
@@ -124,9 +126,12 @@ DEFAULT_WORKERS = 2
 # Rows per request in resumeKey mode. Once a request has read about 1,600
 # pages (as counted by showNumPages), the CDX server silently leaves out most
 # of the rows after that (measured on 2026-12-04 and 2026-12-07). `limit`
-# usually ends a response earlier: on mozilla.org/*, rows were missing with
-# 150000 but not with 10000.
-DEFAULT_LIMIT = 10000
+# counts rows before filtering, and 100000 rows are about 17 pages, well
+# short of that. Smaller values are slow: 10000 would take about 117 minutes
+# on mozilla.org/* (estimated on 2026-12-08, excluding this tool's own
+# processing). Larger values save little (about 5 minutes with 500000) and
+# refetch more rows when a response is cut off.
+DEFAULT_LIMIT = 100000
 # Seconds between checks while waiting for page fetches. Windows delivers
 # Ctrl+C to a waiting main thread only when its wait returns, so the wait
 # for completed pages is split into polls of this length.
@@ -1794,8 +1799,8 @@ examples:
         type=int,
         default=DEFAULT_LIMIT,
         help="maximum rows per request, for resumeKey sequential fetch only "
-        "(pagination mode ignores it; larger values can miss archived URLs on "
-        f"large targets; default: {DEFAULT_LIMIT})",
+        "(pagination mode ignores it; larger values can be faster, but values "
+        f"that are too large can miss archived URLs; default: {DEFAULT_LIMIT})",
     )
     parser.add_argument(
         "--page-size",

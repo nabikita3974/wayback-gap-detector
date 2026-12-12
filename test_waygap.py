@@ -5259,6 +5259,7 @@ def test_resumekey_cache_write_failure_hints_kept_key(
         ("2", "KEY1"),
         ("3", "KEY1"),
         ("4", "KEY1"),
+        ("5", "KEY1"),
     ],
 )
 def test_rerun_without_verified_key_starts_from_beginning(
@@ -5639,7 +5640,9 @@ def test_exact_cache_options_still_reach_fetch(tmp_path: Path, option: str):
 
 
 @pytest.mark.parametrize("resumed", [False, True])
-@pytest.mark.parametrize(("options", "limit"), [([], 10000), (["--limit", "500"], 500)])
+@pytest.mark.parametrize(
+    ("options", "limit"), [([], 100000), (["--limit", "500"], 500)]
+)
 def test_resumekey_requests_send_limit(tmp_path, resumed, options, limit):
     cache = tmp_path / "cache.db"
     input_file = tmp_path / "urls.txt"
