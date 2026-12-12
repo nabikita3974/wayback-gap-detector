@@ -5253,7 +5253,13 @@ def test_resumekey_cache_write_failure_hints_kept_key(
 
 @pytest.mark.parametrize(
     "resumekey_v, resume_key",
-    [(None, None), (RESUMEKEY_FETCH_VERSION, None), ("2", "KEY1"), ("3", "KEY1")],
+    [
+        (None, None),
+        (RESUMEKEY_FETCH_VERSION, None),
+        ("2", "KEY1"),
+        ("3", "KEY1"),
+        ("4", "KEY1"),
+    ],
 )
 def test_rerun_without_verified_key_starts_from_beginning(
     tmp_path, monkeypatch, resumekey_v, resume_key
