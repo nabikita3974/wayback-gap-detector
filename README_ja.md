@@ -68,7 +68,6 @@ waygap TARGET_URL [OPTIONS]
 | `--workers N` | `2` | 並列ページ取得のワーカー数（リクエストは全ワーカー合計で2.5秒に1回までに制限） |
 | `--batch-size N` | `500` | DB照合時のURL照会バッチサイズ |
 | `--output-archived [FILE]` | `archived.txt` | アーカイブ済みURL（照合された手元入力行）もファイルに書き出す |
-| `--resume-key KEY` | *(なし)* | 中断した `resumeKey` フォールバック取得を再開（paginationモードは自動再開） |
 | `--limit N` | `10000` | `resumeKey` 逐次取得専用の、1リクエストで受け取る最大行数（paginationモードでは無視される）。大きくすると、大きな対象でアーカイブ済みのURLが漏れることがある |
 | `--version` | — | プログラムのバージョンを表示して終了 |
 | `-v`, `--verbose` | — | DEBUGレベルのログを有効化 |
@@ -100,9 +99,7 @@ waygap "https://example.com/blog/*" \
 
 ### 中断した取得の再開
 
-paginationモード（既定）は自動で再開します: 完了済みページはキャッシュDBに記録されるため、同じコマンドを再実行すれば続きから取得します。手動での削除は不要です。キャッシュを意図的に一から作り直したい場合のみ `--refresh` を使います。
-
-`--resume-key` が必要になるのは `resumeKey` フォールバック経路（サーバがpagination非対応の場合）のみです。フォールバック実行が途中で停止したら、ツールがログに出力する `--resume-key` オプションを同じコマンドで指定してください。
+取得が途中で止まったときは、止まったときに表示されるメッセージに従ってください。通常は、そこまでの進み具合がキャッシュDBに記録されているため、同じコマンドを再実行すれば続きから取得します。キャッシュを意図的に一から作り直したい場合のみ `--refresh` を使います。
 
 ---
 
@@ -166,6 +163,7 @@ Issueやプルリクエストは歓迎します。プルリクエストは1つ�
 - [nabikita3974](https://github.com/nabikita3974)
 - [abhinavrastogi2627](https://github.com/abhinavrastogi2627)
 - [imshah-id](https://github.com/imshah-id)
+- [Abdulrehman1978](https://github.com/Abdulrehman1978)
 
 ---
 

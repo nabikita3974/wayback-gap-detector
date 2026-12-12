@@ -66,7 +66,6 @@ For a list that spans several domains, split it into one input file per domain a
 | `--workers N` | `2` | Parallel page fetch workers (requests are capped at one every 2.5 s across all workers) |
 | `--batch-size N` | `500` | URL lookup batch size for DB scan |
 | `--output-archived [FILE]` | `archived.txt` | Also write archived URLs (the matched local input lines) to a file |
-| `--resume-key KEY` | *(none)* | Resume an interrupted `resumeKey` fallback fetch (pagination mode resumes automatically) |
 | `--limit N` | `10000` | Maximum rows per request, for `resumeKey` sequential fetch only (pagination mode ignores it). Larger values can miss archived URLs on large targets |
 | `--version` | — | Show the program version and exit |
 | `-v`, `--verbose` | — | Enable DEBUG-level logging |
@@ -99,14 +98,10 @@ For unexpected errors, add `-v` to include a traceback for troubleshooting.
 
 ### Resume an interrupted fetch
 
-Pagination mode (the default) resumes automatically: completed pages are
-recorded in the cache database, so re-running the same command continues
-where it left off. No manual cleanup is needed; use `--refresh` only when you
-want to rebuild the cache from scratch.
-
-`--resume-key` is only needed for the `resumeKey` fallback path (used when the
-server does not support pagination): if a fallback run stops mid-way, use the
-`--resume-key` option that the tool logs to the same command.
+If a fetch stops partway, follow the message shown when it stops. Usually,
+re-running the same command continues where it left off, because the progress
+so far is recorded in the cache database. Use `--refresh` only when you want
+to rebuild the cache from scratch.
 
 ---
 
@@ -184,6 +179,7 @@ Issues and pull requests are welcome; please keep each PR to one logical change.
 - [nabikita3974](https://github.com/nabikita3974)
 - [abhinavrastogi2627](https://github.com/abhinavrastogi2627)
 - [imshah-id](https://github.com/imshah-id)
+- [Abdulrehman1978](https://github.com/Abdulrehman1978)
 
 ---
 

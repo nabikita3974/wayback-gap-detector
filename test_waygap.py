@@ -90,6 +90,23 @@ def _json_response(payload):
     return m
 
 
+def _resumekey_json_response(payload):
+    """Model rows returned by the unfiltered resumeKey request."""
+    if not isinstance(payload, list) or not payload or payload[0] != ["original"]:
+        return _json_response(payload)
+    converted = [["original", "statuscode"]]
+    after_separator = False
+    for row in payload[1:]:
+        if row == []:
+            after_separator = True
+            converted.append(row)
+        elif not after_separator and isinstance(row, list) and len(row) == 1:
+            converted.append([row[0], "200"])
+        else:
+            converted.append(row)
+    return _json_response(converted)
+
+
 def _status_response(status, headers=None):
     """Build a mocked requests.Response with an empty body and `status`."""
     m = MagicMock()
@@ -992,14 +1009,16 @@ class TestCdxRateLimit429(unittest.TestCase):
     ):
         mock_session = mock_session_cls.return_value
         mock_session.get.side_effect = [
-            _json_response([["original"], ["http://a.example/"], [], ["KEY1"]])
+            _resumekey_json_response(
+                [["original"], ["http://a.example/"], [], ["KEY1"]]
+            )
         ] + [_status_response(429)] * 4
 
         with (
             patch("waygap._CDX_LIMITER"),
             self.assertRaises(waygap.ResumeKeyRequestError) as cm,
         ):
-            _drain(fetch_resumekey_rows(TARGET, None, None, None, mock_session, {}))
+            _drain(fetch_resumekey_rows(TARGET, None, None, mock_session, {}))
 
         self.assertEqual(cm.exception.resume_key, "KEY1")
         self.assertIn("429", str(cm.exception))
@@ -1052,34 +1071,6 @@ class TestCdx5xxRetry(unittest.TestCase):
     @staticmethod
     def _sleeps(mock_sleep) -> list:
         return [c.args[0] for c in mock_sleep.call_args_list]
-
-    @patch("waygap.time.sleep")
-    @patch("requests.Session")
-    def test_persistent_5xx_waits_10_20_s(self, mock_session_cls, mock_sleep):
-        for status in (500, 502, 503, 504):
-            with self.subTest(status=status):
-                mock_sleep.reset_mock()
-                mock_session = mock_session_cls.return_value
-                mock_session.get.reset_mock()
-                mock_session.get.side_effect = [_status_response(status)] * 3 + [
-                    _json_response([["original"]])
-                ]
-
-                with (
-                    patch("waygap._CDX_LIMITER") as mock_limiter,
-                    self.assertLogs("waygap", level="WARNING") as logs,
-                    self.assertRaises(CDXAPIError),
-                ):
-                    _get_with_retries(mock_session, self.URL, {}, {})
-
-                self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
-                self.assertEqual(mock_session.get.call_count, 3)
-                self.assertEqual(mock_limiter.wait.call_count, 3)
-                mock_limiter.pause.assert_not_called()
-                request_errors = [
-                    line for line in logs.output if "Request error (attempt" in line
-                ]
-                self.assertEqual(len(request_errors), 3)
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
@@ -1215,10 +1206,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "241"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "241"})
         ]
 
         with (
@@ -1228,7 +1217,7 @@ class TestCdx5xxRetry(unittest.TestCase):
             _get_with_retries(mock_session, self.URL, {}, {})
 
         self.assertIn("241", str(cm.exception))
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
         mock_limiter.pause.assert_not_called()
 
     @patch("waygap.time.sleep")
@@ -1250,7 +1239,7 @@ class TestCdx5xxRetry(unittest.TestCase):
         self.assertEqual(self._sleeps(mock_sleep), [10.0])
         self.assertTrue(
             any(
-                "showNumPages request error (attempt 1/3)" in line
+                "showNumPages request error (attempt 1/6)" in line
                 for line in logs.output
             )
         )
@@ -1259,7 +1248,7 @@ class TestCdx5xxRetry(unittest.TestCase):
     @patch("requests.Session")
     def test_get_num_pages_persistent_5xx_raises(self, mock_session_cls, mock_sleep):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [_status_response(503)] * 3 + [_json_response(5)]
+        mock_session.get.side_effect = [_status_response(503)] * 6 + [_json_response(5)]
 
         with patch("waygap._CDX_LIMITER"), self.assertRaises(CDXAPIError) as cm:
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
@@ -1267,8 +1256,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self.assertIn(
             "showNumPages request failed (max retries reached)", str(cm.exception)
         )
-        self.assertEqual(mock_session.get.call_count, 3)
-        self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
+        self.assertEqual(mock_session.get.call_count, 6)
+        self.assertEqual(self._sleeps(mock_sleep), [10, 20, 40, 80, 160])
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
@@ -1324,17 +1313,15 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "241"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "241"})
         ]
 
         with patch("waygap._CDX_LIMITER"), self.assertRaises(CDXAPIError) as cm:
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
 
         self.assertIn("241", str(cm.exception))
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
@@ -1342,10 +1329,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "120"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "120"})
         ]
 
         with (
@@ -1355,9 +1340,9 @@ class TestCdx5xxRetry(unittest.TestCase):
         ):
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
 
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
         mock_limiter.pause.assert_not_called()
-        self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
+        self.assertEqual(self._sleeps(mock_sleep), [10, 20, 40, 80, 160])
         self.assertFalse(
             any("pausing all CDX requests" in line for line in logs.output)
         )
@@ -1368,10 +1353,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "120"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "120"})
         ]
 
         with (
@@ -1380,9 +1363,9 @@ class TestCdx5xxRetry(unittest.TestCase):
         ):
             _get_with_retries(mock_session, self.URL, {}, {})
 
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
         self.assertEqual(self._pauses(mock_limiter), [120.0])
-        self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
+        self.assertEqual(self._sleeps(mock_sleep), [10, 20, 40, 80, 160])
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
@@ -1391,16 +1374,18 @@ class TestCdx5xxRetry(unittest.TestCase):
     ):
         mock_session = mock_session_cls.return_value
         mock_session.get.side_effect = [
-            _json_response([["original"], ["http://a.example/"], [], ["KEY1"]]),
+            _resumekey_json_response(
+                [["original"], ["http://a.example/"], [], ["KEY1"]]
+            ),
             _status_response(503, {"Retry-After": "241"}),
-            _json_response([["original"]]),
+            _resumekey_json_response([["original"]]),
         ]
 
         with (
             patch("waygap._CDX_LIMITER"),
             self.assertRaises(waygap.ResumeKeyRequestError) as cm,
         ):
-            _drain(fetch_resumekey_rows(TARGET, None, None, None, mock_session, {}))
+            _drain(fetch_resumekey_rows(TARGET, None, None, mock_session, {}))
 
         self.assertEqual(cm.exception.resume_key, "KEY1")
         self.assertIn("241", str(cm.exception))
@@ -1411,10 +1396,6 @@ class TestTransportErrorRetry(unittest.TestCase):
     """Tests for retrying connection errors and timeouts in one place."""
 
     URL = "https://example.invalid/"
-
-    @staticmethod
-    def _sleeps(mock_sleep) -> list:
-        return [c.args[0] for c in mock_sleep.call_args_list]
 
     def test_session_sends_once_on_transport_error(self):
         session = waygap.make_session()
@@ -1439,32 +1420,6 @@ class TestTransportErrorRetry(unittest.TestCase):
                     session.get(self.URL, timeout=1)
 
                 self.assertEqual(mock_send.call_count, 1)
-
-    @patch("waygap.time.sleep")
-    @patch("requests.Session")
-    def test_transport_error_retried_3_times(self, mock_session_cls, mock_sleep):
-        for error in (
-            requests.exceptions.ConnectionError("reset"),
-            requests.exceptions.ReadTimeout("timed out"),
-        ):
-            with self.subTest(error=type(error).__name__):
-                mock_sleep.reset_mock()
-                mock_session = mock_session_cls.return_value
-                mock_session.get.reset_mock()
-                mock_session.get.side_effect = [error] * 3 + [
-                    _json_response([["original"]])
-                ]
-
-                with (
-                    patch("waygap._CDX_LIMITER") as mock_limiter,
-                    self.assertRaises(CDXAPIError),
-                ):
-                    _get_with_retries(mock_session, self.URL, {}, {})
-
-                self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
-                self.assertEqual(mock_session.get.call_count, 3)
-                self.assertEqual(mock_limiter.wait.call_count, 3)
-                mock_limiter.pause.assert_not_called()
 
 
 def _html_response():
@@ -1499,10 +1454,11 @@ class TestShowNumPagesErrors(unittest.TestCase):
         ):
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
 
+        attempts = len(waits) + 1
         self.assertIn(
             "showNumPages request failed (max retries reached)", str(cm.exception)
         )
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, attempts)
         self.assertEqual(self._sleeps(mock_sleep), list(waits))
         warnings = [
             r.getMessage()
@@ -1511,7 +1467,10 @@ class TestShowNumPagesErrors(unittest.TestCase):
         ]
         self.assertEqual(
             [w.split(")")[0] for w in warnings],
-            [f"showNumPages request error (attempt {n}/3" for n in (1, 2, 3)],
+            [
+                f"showNumPages request error (attempt {n}/{attempts}"
+                for n in range(1, attempts + 1)
+            ],
         )
         return warnings
 
@@ -1530,10 +1489,10 @@ class TestShowNumPagesErrors(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         self._assert_retried_then_raised(
-            [requests.exceptions.ConnectionError("reset")] * 3 + [_json_response(5)],
+            [requests.exceptions.ConnectionError("reset")] * 6 + [_json_response(5)],
             mock_session_cls,
             mock_sleep,
-            waits=(10.0, 20.0),
+            waits=(10, 20, 40, 80, 160),
         )
 
     @patch("waygap.time.sleep")
@@ -1572,14 +1531,15 @@ class TestShowNumPagesErrors(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         warnings = self._assert_retried_then_raised(
-            [_html_response() for _ in range(3)] + [_json_response(5)],
+            [_html_response() for _ in range(6)] + [_json_response(5)],
             mock_session_cls,
             mock_sleep,
+            waits=(10, 20, 40, 80, 160),
         )
 
         self.assertEqual(
             warnings[0],
-            "showNumPages request error (attempt 1/3): non-numeric response: "
+            "showNumPages request error (attempt 1/6): non-numeric response: "
             "status=200, Content-Type=text/html, content-length=6",
         )
 
@@ -1676,51 +1636,101 @@ class TestFetchResumeKeyRows(unittest.TestCase):
     """Tests for resumeKey detection in the sequential fallback fetch."""
 
     @patch("requests.Session")
+    def test_unfiltered_capture_rows_count_toward_limit(self, mock_session_cls):
+        mock_session = mock_session_cls.return_value
+        mock_session.get.side_effect = [
+            _json_response(
+                [
+                    ["original", "statuscode"],
+                    ["http://missing.example/", "404"],
+                    ["http://present.example/", "200"],
+                    [],
+                    ["KEY1"],
+                ]
+            ),
+            _json_response(
+                [
+                    ["original", "statuscode"],
+                    ["http://also-missing.example/", "503"],
+                    ["http://next.example/", "200"],
+                ]
+            ),
+        ]
+
+        rows, _ = _drain(
+            fetch_resumekey_rows("http://example.com/*", None, 2, mock_session, {})
+        )
+
+        self.assertEqual(
+            rows,
+            [
+                ["http://present.example/", "200"],
+                ["http://next.example/", "200"],
+            ],
+        )
+        requests = [call.kwargs["params"] for call in mock_session.get.call_args_list]
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all(p["limit"] == 2 for p in requests))
+        self.assertTrue(all(p["fl"] == "original,statuscode" for p in requests))
+        self.assertTrue(
+            all("filter" not in p and "collapse" not in p for p in requests)
+        )
+
+    @patch("requests.Session")
     def test_separator_key_is_followed(self, mock_session_cls):
         mock_session = mock_session_cls.return_value
         mock_session.get.side_effect = [
-            _json_response([["original"], ["http://a.example/"], [], ["KEY1"]]),
-            _json_response([["original"], ["http://b.example/"]]),
+            _json_response(
+                [["original", "statuscode"], ["http://a.example/", "200"], [], ["KEY1"]]
+            ),
+            _json_response([["original", "statuscode"], ["http://b.example/", "200"]]),
         ]
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
-        self.assertEqual(rows, [["http://a.example/"], ["http://b.example/"]])
+        self.assertEqual(
+            rows,
+            [["http://a.example/", "200"], ["http://b.example/", "200"]],
+        )
         self.assertIsNone(last_key)
         self.assertEqual(mock_session.get.call_count, 2)
         second_params = mock_session.get.call_args_list[1].kwargs["params"]
         self.assertEqual(second_params.get("resumeKey"), "KEY1")
+        self.assertEqual(second_params["fl"], "original,statuscode")
+        self.assertNotIn("filter", second_params)
+        self.assertNotIn("collapse", second_params)
 
     @patch("requests.Session")
     def test_trailing_non_url_row_is_kept(self, mock_session_cls):
         mock_session = mock_session_cls.return_value
         mock_session.get.return_value = _json_response(
-            [["original"], ["http://a.example/"], ["dns:a.example"]]
+            [
+                ["original", "statuscode"],
+                ["http://a.example/", "200"],
+                ["dns:a.example", "200"],
+            ]
         )
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
-        self.assertEqual(rows, [["http://a.example/"], ["dns:a.example"]])
+        self.assertEqual(
+            rows,
+            [["http://a.example/", "200"], ["dns:a.example", "200"]],
+        )
         self.assertIsNone(last_key)
         self.assertEqual(mock_session.get.call_count, 1)
 
     @patch("requests.Session")
     def test_header_only_response_is_a_normal_end(self, mock_session_cls):
         mock_session = mock_session_cls.return_value
-        mock_session.get.return_value = _json_response([["original"]])
+        mock_session.get.return_value = _json_response([["original", "statuscode"]])
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
         self.assertEqual(rows, [])
@@ -1732,36 +1742,38 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         mock_session = mock_session_cls.return_value
         mock_session.get.return_value = _json_response(
             [
-                ["original"],
+                ["original", "statuscode"],
                 {"bad": "row"},
-                ["http://a.example/"],
+                ["http://a.example/", "200"],
                 [],
                 "invalid_string",
-                ["https://b.example/"],
+                ["https://b.example/", "404"],
             ]
         )
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
-        self.assertEqual(rows, [["http://a.example/"], ["https://b.example/"]])
+        self.assertEqual(rows, [["http://a.example/", "200"]])
         self.assertIsNone(last_key)
 
     @patch("requests.Session")
     def test_repeated_response_key_raises(self, mock_session_cls):
         mock_session = mock_session_cls.return_value
         mock_session.get.side_effect = [
-            _json_response([["original"], ["http://a.example/"], [], ["KEY1"]]),
-            _json_response([["original"], ["http://b.example/"], [], ["KEY1"]]),
+            _json_response(
+                [["original", "statuscode"], ["http://a.example/", "200"], [], ["KEY1"]]
+            ),
+            _json_response(
+                [["original", "statuscode"], ["http://b.example/", "200"], [], ["KEY1"]]
+            ),
         ]
 
         with self.assertRaises(CDXAPIError):
             _drain(
                 fetch_resumekey_rows(
-                    "http://example.com/*", None, None, None, mock_session, {}
+                    "http://example.com/*", None, None, mock_session, {}
                 )
             )
 
@@ -1769,13 +1781,13 @@ class TestFetchResumeKeyRows(unittest.TestCase):
     def test_request_side_cycle_raises(self, mock_session_cls):
         mock_session = mock_session_cls.return_value
         mock_session.get.return_value = _json_response(
-            [["original"], ["http://a.example/"], [], ["KEY0"]]
+            [["original", "statuscode"], ["http://a.example/", "200"], [], ["KEY0"]]
         )
 
         with self.assertRaises(CDXAPIError):
             _drain(
                 fetch_resumekey_rows(
-                    "http://example.com/*", "KEY0", None, None, mock_session, {}
+                    "http://example.com/*", "KEY0", None, mock_session, {}
                 )
             )
         self.assertEqual(mock_session.get.call_count, 1)
@@ -1784,18 +1796,21 @@ class TestFetchResumeKeyRows(unittest.TestCase):
     def test_key_without_rows_is_followed(self, mock_session_cls):
         mock_session = mock_session_cls.return_value
         mock_session.get.side_effect = [
-            _json_response([["original"], ["http://a.example/"], [], ["KEY1"]]),
-            _json_response([["original"], [], ["KEY2"]]),
-            _json_response([["original"], ["http://c.example/"]]),
+            _json_response(
+                [["original", "statuscode"], ["http://a.example/", "200"], [], ["KEY1"]]
+            ),
+            _json_response([["original", "statuscode"], [], ["KEY2"]]),
+            _json_response([["original", "statuscode"], ["http://c.example/", "200"]]),
         ]
 
         rows, _ = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
-        self.assertEqual(rows, [["http://a.example/"], ["http://c.example/"]])
+        self.assertEqual(
+            rows,
+            [["http://a.example/", "200"], ["http://c.example/", "200"]],
+        )
         self.assertEqual(mock_session.get.call_count, 3)
 
 
@@ -1812,6 +1827,10 @@ def _no_pagination_response():
 
 def _no_network(url, params=None, headers=None, timeout=None):
     raise AssertionError(f"unexpected request: {params}")
+
+
+def _error_messages(records: list[logging.LogRecord]) -> list[str]:
+    return [r.getMessage() for r in records if r.levelno >= logging.ERROR]
 
 
 def _pack_cdx_resume_key(text: str) -> str:
@@ -1883,7 +1902,15 @@ class _ResumeKeyCdx:
                 len(self.rows),
             )
         end = start + params["limit"]
-        payload = [["original"], *([row[2]] for row in self.rows[start:end])]
+        include_status = "statuscode" in params.get("fl", "")
+        header = ["original", "statuscode"] if include_status else ["original"]
+        payload = [
+            header,
+            *(
+                [row[2], "200"] if include_status else [row[2]]
+                for row in self.rows[start:end]
+            ),
+        ]
         if end < len(self.rows):
             payload += [[], [self.key_for(end)]]
         return _json_response(payload)
@@ -1956,10 +1983,12 @@ class TestResumeKeyCache(unittest.TestCase):
             if "showNumPages" in params:
                 return _no_pagination_response()
             if params.get("resumeKey") is None:
-                return _json_response(
+                return _resumekey_json_response(
                     [["original"], ["http://a.example/"], [], ["KEY1"]]
                 )
-            return _json_response([["original"], ["http://b.example/"], [], ["KEY1"]])
+            return _resumekey_json_response(
+                [["original"], ["http://b.example/"], [], ["KEY1"]]
+            )
 
         mock_session_cls.return_value.get.side_effect = _route
 
@@ -1979,13 +2008,13 @@ class TestResumeKeyCache(unittest.TestCase):
                 return _no_pagination_response()
             key = params.get("resumeKey")
             if key is None:
-                return _json_response(
+                return _resumekey_json_response(
                     [["original"], ["http://a.example/"], [], ["KEY1"]]
                 )
             if key == "KEY1":
-                return _json_response([["original"], [], ["KEY2"]])
+                return _resumekey_json_response([["original"], [], ["KEY2"]])
             if key == "KEY2":
-                return _json_response([["original"], ["http://c.example/"]])
+                return _resumekey_json_response([["original"], ["http://c.example/"]])
             raise AssertionError(f"unexpected params: {params}")
 
         mock_session_cls.return_value.get.side_effect = _route
@@ -2002,12 +2031,12 @@ class TestResumeKeyCache(unittest.TestCase):
     @patch("requests.Session")
     def test_resume_key_cycle_leaves_cache_incomplete(self, mock_session_cls):
         self._make_cache(urls=["http://a.example/"], resume_key="KEY1", marked=True)
-        mock_session_cls.return_value.get.return_value = _json_response(
+        mock_session_cls.return_value.get.return_value = _resumekey_json_response(
             [["original"], ["http://b.example/"], [], ["KEY1"]]
         )
 
         with self.assertRaises(CDXAPIError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
+            ensure_archived_db(TARGET, self.cache)
 
         keys, meta = self._state()
         self.assertEqual(meta.get("completed"), "0")
@@ -2021,7 +2050,7 @@ class TestResumeKeyCache(unittest.TestCase):
             if "showNumPages" in params:
                 return _no_pagination_response()
             if params.get("resumeKey") is None:
-                return _json_response(
+                return _resumekey_json_response(
                     [["original"], ["http://a.example/"], [], ["KEY1"]]
                 )
             raise requests.exceptions.ConnectionError("down")
@@ -2039,11 +2068,11 @@ class TestResumeKeyCache(unittest.TestCase):
         def _route_resume(url, params=None, headers=None, timeout=None):
             params = params or {}
             if params.get("resumeKey") == "KEY1":
-                return _json_response([["original"], ["http://b.example/"]])
+                return _resumekey_json_response([["original"], ["http://b.example/"]])
             raise AssertionError(f"unexpected params: {params}")
 
         mock_session_cls.return_value.get.side_effect = _route_resume
-        ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
+        ensure_archived_db(TARGET, self.cache)
 
         keys, meta = self._state()
         self.assertEqual(
@@ -2059,7 +2088,9 @@ class TestResumeKeyCache(unittest.TestCase):
         if "showNumPages" in params:
             return _no_pagination_response()
         if params.get("resumeKey") is None:
-            return _json_response([["original"], ["http://a.example/"], [], ["KEY1"]])
+            return _resumekey_json_response(
+                [["original"], ["http://a.example/"], [], ["KEY1"]]
+            )
         raise requests.exceptions.ConnectionError("down")
 
     @patch("waygap.time.sleep")
@@ -2087,10 +2118,14 @@ class TestResumeKeyCache(unittest.TestCase):
         ):
             self.assertEqual(main(), 1)
 
-        messages = [r.getMessage() for r in logs.records]
-        saved = messages.index("Fetched rows stored (1 records).")
-        hint = messages.index("  --resume-key KEY1")
-        self.assertLess(saved, hint)
+        self.assertEqual(
+            _error_messages(logs.records),
+            [
+                "Fetched rows stored (1 unique URLs).",
+                "CDX API fetch error: CDX API fetch error (max retries reached): down",
+                "Failed at resumeKey=KEY1. Re-run the same command to resume.",
+            ],
+        )
 
     @patch("waygap.insert_urls", side_effect=sqlite3.OperationalError("disk full"))
     @patch("waygap.time.sleep")
@@ -2122,16 +2157,17 @@ class TestResumeKeyCache(unittest.TestCase):
         ):
             self.assertEqual(main(), 1)
 
-        _insert.assert_called_once()
+        # Once at the end of the response and once more when the run stops.
+        self.assertEqual(_insert.call_count, 2)
+        for call in _insert.call_args_list:
+            self.assertEqual(call.args[1], [normalize_key("http://a.example/")])
         self.assertEqual(
-            _insert.call_args.args[1], [normalize_key("http://a.example/")]
+            _error_messages(logs.records),
+            [
+                f"Cache database error for {self.cache}: disk full. "
+                "If the cache is corrupt, use --refresh to rebuild it."
+            ],
         )
-        messages = [r.getMessage() for r in logs.records]
-        self.assertTrue(
-            any(f"{self.cache}: disk full" in message for message in messages)
-        )
-        self.assertFalse(any("--resume-key" in m for m in messages), messages)
-        self.assertFalse(any("Fetched rows stored" in m for m in messages), messages)
         keys, meta = self._state()
         self.assertEqual(keys, set())
         self.assertEqual(meta.get("completed"), "0")
@@ -2172,11 +2208,13 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(keys, {normalize_key("http://a.example/")})
         self.assertEqual(meta.get("completed"), "0")
         self.assertNotIn("resume_key", meta)
-        messages = [record.getMessage() for record in logs.records]
-        self.assertTrue(
-            any(f"{self.cache}: checkpoint full" in message for message in messages)
+        self.assertEqual(
+            _error_messages(logs.records),
+            [
+                f"Cache database error for {self.cache}: checkpoint full. "
+                "If the cache is corrupt, use --refresh to rebuild it."
+            ],
         )
-        self.assertFalse(any("--resume-key" in message for message in messages))
 
     @patch("requests.Session")
     def test_pre_checkpoint_completed_cache_is_fetched_again(self, mock_session_cls):
@@ -2190,7 +2228,7 @@ class TestResumeKeyCache(unittest.TestCase):
             lambda url, params=None, **kwargs: (
                 _no_pagination_response()
                 if "showNumPages" in (params or {})
-                else _json_response([["original"], ["http://b.example/"]])
+                else _resumekey_json_response([["original"], ["http://b.example/"]])
             )
         )
         ensure_archived_db(TARGET, self.cache)
@@ -2208,7 +2246,7 @@ class TestResumeKeyCache(unittest.TestCase):
             if "showNumPages" in params:
                 return _no_pagination_response()
             if params.get("resumeKey") is None:
-                return _json_response(
+                return _resumekey_json_response(
                     [["original"], ["http://a.example/"], [], ["KEY1"]]
                 )
             raise KeyboardInterrupt
@@ -2228,7 +2266,7 @@ class TestResumeKeyCache(unittest.TestCase):
             if "showNumPages" in params:
                 return _no_pagination_response()
             if params.get("resumeKey") is None:
-                return _json_response([["original"], ["http://b.example/"]])
+                return _resumekey_json_response([["original"], ["http://b.example/"]])
             raise AssertionError(f"unexpected params: {params}")
 
         mock_session_cls.return_value.get.side_effect = _route
@@ -2296,89 +2334,6 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(keys, {normalize_key("http://a.example/")})
         self.assertEqual(meta.get("completed"), "1")
 
-    @patch("requests.Session")
-    def test_resume_key_without_cache_is_rejected(self, mock_session_cls):
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-        self.assertFalse(os.path.exists(self.cache))
-
-    @patch("requests.Session")
-    def test_resume_key_with_other_settings_is_rejected(self, mock_session_cls):
-        self._make_cache(target="http://other.example/*", urls=["http://o.example/"])
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-        keys, meta = self._state()
-        self.assertEqual(keys, {normalize_key("http://o.example/")})
-        self.assertEqual(meta.get("target_url"), "http://other.example/*")
-
-    @patch("requests.Session")
-    def test_resume_key_on_completed_cache_is_rejected(self, mock_session_cls):
-        self._make_cache(completed="1", urls=["http://a.example/"])
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-        _, meta = self._state()
-        self.assertEqual(meta.get("completed"), "1")
-
-    @patch("requests.Session")
-    def test_resume_key_on_pagination_cache_is_rejected(self, mock_session_cls):
-        self._make_cache(mode="pagination")
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-    @patch("requests.Session")
-    def test_resume_key_without_checkpoint_is_rejected(self, mock_session_cls):
-        for mode in (None, "resumekey"):
-            with self.subTest(mode=mode):
-                if os.path.exists(self.cache):
-                    os.remove(self.cache)
-                self._make_cache(mode=mode, urls=["http://a.example/"])
-                before = self._state()
-                mock_session_cls.return_value.get.side_effect = _no_network
-                with self.assertRaisesRegex(CacheError, "run without --resume-key"):
-                    ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-                self.assertEqual(self._state(), before)
-        mock_session_cls.assert_not_called()
-
-    @patch("requests.Session")
-    def test_resume_key_must_match_saved_checkpoint(self, mock_session_cls):
-        self._make_cache(urls=["http://a.example/"], resume_key="KEY2", marked=True)
-        before = self._state()
-        mock_session_cls.return_value.get.side_effect = _no_network
-        with self.assertRaisesRegex(CacheError, "saved resume key"):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY5")
-        self.assertEqual(self._state(), before)
-        mock_session_cls.assert_not_called()
-
-    @patch("requests.Session")
-    def test_old_fetch_version_checkpoint_is_rejected(self, mock_session_cls):
-        mock_session_cls.return_value.get.side_effect = _no_network
-        for version in ("2", "3"):
-            with self.subTest(resumekey_v=version):
-                if os.path.exists(self.cache):
-                    os.remove(self.cache)
-                self._make_cache(resume_key="KEY1")
-                conn = open_db(self.cache)
-                try:
-                    write_meta(conn, {"resumekey_v": version})
-                finally:
-                    conn.close()
-                before = self._state()
-                with self.assertRaisesRegex(CacheError, "run without --resume-key"):
-                    ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-                self.assertEqual(self._state(), before)
-        mock_session_cls.assert_not_called()
-
     @patch("waygap.time.sleep")
     @patch("requests.Session")
     def test_resumed_failure_advances_checkpoint_after_saving_rows(
@@ -2389,14 +2344,14 @@ class TestResumeKeyCache(unittest.TestCase):
         def route(url, params=None, headers=None, timeout=None):
             params = params or {}
             if params.get("resumeKey") == "KEY1":
-                return _json_response(
+                return _resumekey_json_response(
                     [["original"], ["http://b.example/"], [], ["KEY2"]]
                 )
             raise requests.exceptions.ConnectionError("down")
 
         mock_session_cls.return_value.get.side_effect = route
         with self.assertRaises(CDXAPIError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
+            ensure_archived_db(TARGET, self.cache)
         keys, meta = self._state()
         self.assertEqual(
             keys, {normalize_key(u) for u in ["http://a.example/", "http://b.example/"]}
@@ -2433,33 +2388,6 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(meta.get("resumekey_v"), RESUMEKEY_FETCH_VERSION)
         self.assertNotIn("resume_key", meta)
 
-        mock_session_cls.reset_mock()
-        mock_session_cls.return_value.get.side_effect = _no_network
-        with self.assertRaisesRegex(CacheError, "no verified saved resume key"):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-        self.assertEqual(self._state(), (keys, meta))
-        mock_session_cls.assert_not_called()
-
-    @patch("requests.Session")
-    def test_legacy_cache_can_restart_without_resume_key(self, mock_session_cls):
-        self._make_cache(urls=["http://a.example/"])
-        mock_session_cls.return_value.get.side_effect = (
-            lambda url, params=None, **kwargs: (
-                _no_pagination_response()
-                if "showNumPages" in (params or {})
-                else _json_response(
-                    [["original"], ["http://a.example/"], ["http://b.example/"]]
-                )
-            )
-        )
-        ensure_archived_db(TARGET, self.cache)
-        keys, meta = self._state()
-        self.assertEqual(
-            keys, {normalize_key(u) for u in ["http://a.example/", "http://b.example/"]}
-        )
-        self.assertEqual(meta.get("completed"), "1")
-        self.assertEqual(meta.get("resumekey_v"), RESUMEKEY_FETCH_VERSION)
-
     @patch("requests.Session")
     def test_limit_chain_keeps_rows_named_by_resume_keys(self, mock_session_cls):
         server = _ResumeKeyCdx(_one_capture_rows(5))
@@ -2473,7 +2401,7 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(meta.get("completed"), "1")
 
     @patch("requests.Session")
-    def test_manual_resume_keeps_row_named_by_saved_key(self, mock_session_cls):
+    def test_resume_keeps_row_named_by_saved_key(self, mock_session_cls):
         server = _ResumeKeyCdx(_one_capture_rows(5))
         saved_key = server.key_for(2)
         self._make_cache(
@@ -2483,7 +2411,7 @@ class TestResumeKeyCache(unittest.TestCase):
         )
         mock_session_cls.return_value.get.side_effect = server.get
 
-        ensure_archived_db(TARGET, self.cache, initial_resume_key=saved_key, limit=2)
+        ensure_archived_db(TARGET, self.cache, limit=2)
 
         keys, meta = self._state()
         self.assertEqual(keys, server.keys())
@@ -2514,7 +2442,7 @@ class TestResumeKeyCache(unittest.TestCase):
             key = params.get("resumeKey")
             sent_keys.append(key)
             # An unexpected key ends the fetch; the caller checks sent_keys.
-            return _json_response(chunks.get(key, [["original"]]))
+            return _resumekey_json_response(chunks.get(key, [["original"]]))
 
         return route
 
@@ -2689,17 +2617,6 @@ class TestMainInputValidation(unittest.TestCase):
 
 
 class TestMainResumeKeyOptions(unittest.TestCase):
-    def _run_main(self, *args):
-        with (
-            patch("sys.argv", ["waygap.py", TARGET, *args]),
-            patch("waygap.ensure_archived_db") as mock_ensure,
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            with self.assertRaises(SystemExit) as cm:
-                main()
-        mock_ensure.assert_not_called()
-        return cm.exception.code
-
     @patch("waygap.ensure_archived_db")
     def test_failed_fetch_hint_matches_retained_progress(self, mock_ensure):
         from waygap import ResumeKeyRequestError
@@ -2707,14 +2624,27 @@ class TestMainResumeKeyOptions(unittest.TestCase):
         input_file = Path(self.enterContext(tempfile.TemporaryDirectory())) / "urls.txt"
         input_file.touch()
 
+        no_cache_hint = (
+            "Re-run the same command to start from the beginning. "
+            "Omit --no-cache on future runs to retain progress."
+        )
         cases = [
-            (None, [], False),
-            ("KEY1", [], True),
-            ("KEY1", ["--refresh"], True),
-            (None, ["--no-cache"], False),
-            ("KEY1", ["--no-cache"], False),
+            (None, [], "Re-run the same command to start from the beginning."),
+            (
+                "KEY1",
+                [],
+                "Failed at resumeKey=KEY1. Re-run the same command to resume.",
+            ),
+            (
+                "KEY1",
+                ["--refresh"],
+                "Failed at resumeKey=KEY1. "
+                "Remove --refresh and re-run the command to resume.",
+            ),
+            (None, ["--no-cache"], no_cache_hint),
+            ("KEY1", ["--no-cache"], no_cache_hint),
         ]
-        for key, args, can_resume in cases:
+        for key, args, hint in cases:
             with self.subTest(key=key, args=args):
                 mock_ensure.side_effect = ResumeKeyRequestError("request failed", key)
                 with (
@@ -2725,21 +2655,36 @@ class TestMainResumeKeyOptions(unittest.TestCase):
                     self.assertLogs("waygap", level="INFO") as logs,
                 ):
                     self.assertEqual(main(), 1)
-                text = "\n".join(logs.output)
-                if can_resume:
-                    self.assertIn("--resume-key KEY1", text)
-                    if "--refresh" in args:
-                        self.assertIn("remove --refresh", text.lower())
-                else:
-                    self.assertNotIn("--resume-key", text)
-                    self.assertIn("re-run the same command", text.lower())
-                self.assertNotIn("(initial)", text)
+                self.assertEqual(
+                    _error_messages(logs.records), ["request failed", hint]
+                )
 
-    def test_resume_key_with_no_cache_is_rejected(self):
-        self.assertEqual(self._run_main("--resume-key", "KEY1", "--no-cache"), 2)
+    def test_resume_key_option_is_removed(self):
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", ["waygap.py", TARGET, "--resume-key", "KEY1"]),
+            patch("waygap.ensure_archived_db") as mock_ensure,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn(
+            "waygap: error: unrecognized arguments: --resume-key KEY1",
+            stderr.getvalue(),
+        )
+        mock_ensure.assert_not_called()
 
-    def test_resume_key_with_refresh_is_rejected(self):
-        self.assertEqual(self._run_main("--resume-key", "KEY1", "--refresh"), 2)
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["waygap.py", "--help"]),
+            contextlib.redirect_stdout(stdout),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            main()
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("--refresh", stdout.getvalue())
+        self.assertNotIn("--resume-key", stdout.getvalue())
 
 
 class TestMainWorkersDefault(unittest.TestCase):
@@ -3045,11 +2990,11 @@ class TestCDXPaginationDB(unittest.TestCase):
                 r.status_code = 400
                 return r
             if params.get("resumeKey") is None:
-                return _json_response(
+                return _resumekey_json_response(
                     [["original"], ["http://x.example/"], [], ["KEY1"]]
                 )
             if params.get("resumeKey") == "KEY1":
-                return _json_response([["original"], ["http://y.example/"]])
+                return _resumekey_json_response([["original"], ["http://y.example/"]])
             raise AssertionError(f"unexpected params: {params}")
 
         mock_session = mock_session_cls.return_value
@@ -3153,7 +3098,7 @@ class TestCDXPaginationDB(unittest.TestCase):
                 return _status_response(404)
             # Recorded and checked below: an AssertionError raised here
             # would make main() return 1 for the wrong reason.
-            return _json_response([["original"]])
+            return _resumekey_json_response([["original"]])
 
         mock_session_cls.return_value.get.side_effect = _route
         with tempfile.TemporaryDirectory() as tmp:
@@ -3188,9 +3133,9 @@ class TestCDXPaginationDB(unittest.TestCase):
         def _route(url, params=None, headers=None, timeout=None):
             params = params or {}
             if "showNumPages" in params:
-                return _json_response(0)
+                return _resumekey_json_response(0)
             if "page" not in params and params.get("resumeKey") is None:
-                return _json_response([["original"], ["http://a.example/"]])
+                return _resumekey_json_response([["original"], ["http://a.example/"]])
             raise AssertionError(f"unexpected params: {params}")
 
         mock_session_cls.return_value.get.side_effect = _route
@@ -4068,10 +4013,10 @@ class TestUnparsableUrls(unittest.TestCase):
             if "showNumPages" in params:
                 return _no_pagination_response()
             if params.get("resumeKey") is None:
-                return _json_response(
+                return _resumekey_json_response(
                     [["original"], ["http://a.example/"], [BAD_PORT_URL], [], ["KEY1"]]
                 )
-            return _json_response(
+            return _resumekey_json_response(
                 [["original"], [LONE_SURROGATE_URL], ["http://b.example/"]]
             )
 
@@ -4179,10 +4124,10 @@ class TestVersion(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), f"waygap {__version__}\n")
 
 
-@pytest.mark.parametrize("mode", ["pagination", "fallback", "manual_resume"])
+@pytest.mark.parametrize("mode", ["pagination", "fallback", "resume"])
 def test_cache_completion_records_utc_build_time(tmp_path, mode):
     cache = str(tmp_path / "cache.db")
-    if mode == "manual_resume":
+    if mode == "resume":
         conn = open_db(cache)
         write_meta(
             conn,
@@ -4200,19 +4145,16 @@ def test_cache_completion_records_utc_build_time(tmp_path, mode):
         params = params or {}
         if "showNumPages" in params:
             return (
-                _json_response(1) if mode == "pagination" else _no_pagination_response()
+                _resumekey_json_response(1)
+                if mode == "pagination"
+                else _no_pagination_response()
             )
-        return _json_response([["original"], ["http://a.example/"]])
+        return _resumekey_json_response([["original"], ["http://a.example/"]])
 
     before = datetime.now(UTC)
     with patch("requests.Session") as session:
         session.return_value.get.side_effect = route
-        ensure_archived_db(
-            TARGET,
-            cache,
-            workers=1,
-            initial_resume_key="KEY1" if mode == "manual_resume" else None,
-        )
+        ensure_archived_db(TARGET, cache, workers=1)
     after = datetime.now(UTC)
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
@@ -4308,10 +4250,10 @@ def test_cache_marked_incomplete_clears_build_time(tmp_path):
         conn.close()
 
 
-@pytest.mark.parametrize("mode", ["pagination", "fallback", "manual_resume"])
+@pytest.mark.parametrize("mode", ["pagination", "fallback", "resume"])
 def test_interrupted_cache_has_no_build_time(tmp_path, mode):
     cache = str(tmp_path / "cache.db")
-    if mode == "manual_resume":
+    if mode == "resume":
         conn = open_db(cache)
         write_meta(
             conn,
@@ -4336,12 +4278,7 @@ def test_interrupted_cache_has_no_build_time(tmp_path, mode):
     with patch("requests.Session") as session:
         session.return_value.get.side_effect = route
         with pytest.raises(KeyboardInterrupt):
-            ensure_archived_db(
-                TARGET,
-                cache,
-                workers=1,
-                initial_resume_key="KEY1" if mode == "manual_resume" else None,
-            )
+            ensure_archived_db(TARGET, cache, workers=1)
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
     assert meta["completed"] == "0"
@@ -4442,13 +4379,13 @@ def test_cache_connection_failure_is_contextual(tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["request", "normalize", "insert"])
-@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("resumed", [False, True])
 def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
-    tmp_path, monkeypatch, stage, manual
+    tmp_path, monkeypatch, stage, resumed
 ):
     cache = str(tmp_path / "cache.db")
     urls = [f"https://example.com/{letter}" for letter in "abcd"]
-    if manual:
+    if resumed:
         conn = open_db(cache)
         write_meta(
             conn,
@@ -4468,18 +4405,24 @@ def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
     def request(_session, _url, params, _headers, **_kwargs):
         nonlocal interrupted
         if "showNumPages" in params:
-            return _json_response(0)
+            return _resumekey_json_response(0)
         key = params.get("resumeKey")
         requests_seen.append(key)
         if stage == "request" and key == "KEY2" and not interrupted:
             interrupted = True
             raise KeyboardInterrupt
         chunks = {
-            None: [[urls[0]], [], ["KEY1"]],
-            "KEY1": [[urls[1]], [urls[2]], [], ["KEY2"]],
-            "KEY2": [[urls[3]]],
+            None: [["original", "statuscode"], [urls[0], "200"], [], ["KEY1"]],
+            "KEY1": [
+                ["original", "statuscode"],
+                [urls[1], "200"],
+                [urls[2], "200"],
+                [],
+                ["KEY2"],
+            ],
+            "KEY2": [["original", "statuscode"], [urls[3], "200"]],
         }
-        return _json_response(chunks[key])
+        return _resumekey_json_response(chunks[key])
 
     normalize = waygap._try_normalize_key
 
@@ -4504,7 +4447,7 @@ def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
     monkeypatch.setattr(waygap, "insert_urls", store)
     monkeypatch.setattr(waygap, "INSERT_CHUNK_SIZE", 1 if stage == "insert" else 100)
     with pytest.raises(KeyboardInterrupt):
-        ensure_archived_db(TARGET, cache, initial_resume_key="KEY1" if manual else None)
+        ensure_archived_db(TARGET, cache)
     checkpoint = "KEY2" if stage == "request" else "KEY1"
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
@@ -4512,7 +4455,7 @@ def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
         assert meta["completed"] == "0"
         assert "built_at" not in meta
     requests_seen.clear()
-    ensure_archived_db(TARGET, cache, initial_resume_key=checkpoint)
+    ensure_archived_db(TARGET, cache)
     assert requests_seen[0] == checkpoint
     with sqlite3.connect(cache) as conn:
         assert count_archived(conn) == 4
@@ -4529,10 +4472,12 @@ def test_cli_resumekey_interrupt_hint_matches_saved_checkpoint(
 
     def request(_session, _url, params, _headers, **_kwargs):
         if "showNumPages" in params:
-            return _json_response(0)
+            return _resumekey_json_response(0)
         if option == "first_request" or params.get("resumeKey") == "KEY1":
             raise KeyboardInterrupt
-        return _json_response([["https://example.com/a"], [], ["KEY1"]])
+        return _resumekey_json_response(
+            [["original", "statuscode"], ["https://example.com/a", "200"], [], ["KEY1"]]
+        )
 
     args = ["waygap.py", TARGET, "--input", str(input_file), "--cache", str(cache)]
     if option in ("refresh", "no_cache"):
@@ -4541,14 +4486,16 @@ def test_cli_resumekey_interrupt_hint_matches_saved_checkpoint(
     monkeypatch.setattr("sys.argv", args)
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert main() == 130
-    text = caplog.text.lower()
-    if option in ("normal", "refresh"):
-        assert "--resume-key key1" in text
-        if option == "refresh":
-            assert "remove --refresh" in text
-    else:
-        assert "--resume-key" not in text
-        assert "start from the beginning" in text
+    assert _error_messages(caplog.records) == [
+        {
+            "normal": "Interrupted. Re-run the same command to resume.",
+            "refresh": "Interrupted. Remove --refresh and re-run the command to resume.",
+            "no_cache": "Interrupted. Re-run the same command to start from the "
+            "beginning. Omit --no-cache on future runs to retain progress.",
+            "first_request": "Interrupted. Re-run the same command to start from "
+            "the beginning.",
+        }[option]
+    ]
     if option != "no_cache":
         with sqlite3.connect(cache) as conn:
             assert read_meta(conn).get("resume_key") == (
@@ -4570,10 +4517,12 @@ def test_resumekey_interrupt_does_not_hint_after_checkpoint_write_failure(
 
     def request(_session, _url, params, _headers, **_kwargs):
         if "showNumPages" in params:
-            return _json_response(0)
+            return _resumekey_json_response(0)
         if params.get("resumeKey") == "KEY1":
             raise KeyboardInterrupt
-        return _json_response([["https://example.com/a"], [], ["KEY1"]])
+        return _resumekey_json_response(
+            [["original", "statuscode"], ["https://example.com/a", "200"], [], ["KEY1"]]
+        )
 
     original_meta = waygap.write_meta
 
@@ -4605,10 +4554,17 @@ def test_resumekey_interrupt_does_not_hint_after_checkpoint_write_failure(
     )
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert main() == (130 if failure.endswith("interrupt") else 1)
-    assert "  --resume-key" not in caplog.text
-    assert "To resume" not in caplog.text
-    if failure.endswith("interrupt"):
-        assert "start from the beginning" in caplog.text
+    if failure == "flush_interrupt":
+        expected = "Interrupted. Re-run the same command to start from the beginning."
+    elif failure == "metadata_interrupt":
+        expected = "Interrupted while saving progress. Re-run the same command."
+    else:
+        problem = "flush failed" if failure == "flush" else "checkpoint write failed"
+        expected = (
+            f"Cache database error for {cache}: {problem}. "
+            "If the cache is corrupt, use --refresh to rebuild it."
+        )
+    assert _error_messages(caplog.records) == [expected]
     with sqlite3.connect(cache) as conn:
         assert "resume_key" not in read_meta(conn)
         assert read_meta(conn)["completed"] == "0"
@@ -4664,8 +4620,8 @@ def test_cli_case_matching_cache_profile_and_fetch_collapse(
     def request(_session, _url, params, _headers, **_kwargs):
         requests_seen.append(dict(params))
         if "showNumPages" in params:
-            return _json_response(0 if fallback else 1)
-        return _json_response([["original"], [archived]])
+            return _resumekey_json_response(0 if fallback else 1)
+        return _resumekey_json_response([["original", "statuscode"], [archived, "200"]])
 
     argv = [
         "waygap",
@@ -4692,7 +4648,13 @@ def test_cli_case_matching_cache_profile_and_fetch_collapse(
     )
     assert bool(requests_seen) is sensitive
     if sensitive:
-        assert all(p["collapse"] == "original" for p in requests_seen)
+        fetch_requests = [p for p in requests_seen if "showNumPages" not in p]
+        if fallback:
+            assert all("collapse" not in p for p in fetch_requests)
+            assert all("filter" not in p for p in fetch_requests)
+            assert all(p["fl"] == "original,statuscode" for p in fetch_requests)
+        else:
+            assert all(p["collapse"] == "original" for p in fetch_requests)
     with contextlib.closing(sqlite3.connect(cache)) as conn:
         assert read_meta(conn)["key_profile"] == (
             "surt:path_lowercase=False,query_lowercase=False"
@@ -4705,12 +4667,19 @@ def test_cli_case_matching_cache_profile_and_fetch_collapse(
         requests_seen.clear()
         monkeypatch.setattr("sys.argv", argv)
         assert main() == 0
-        assert requests_seen and all(p["collapse"] == "urlkey" for p in requests_seen)
+        fetch_requests = [p for p in requests_seen if "showNumPages" not in p]
+        if fallback:
+            assert fetch_requests and all("collapse" not in p for p in fetch_requests)
+            assert all(p["fl"] == "original,statuscode" for p in fetch_requests)
+        else:
+            assert fetch_requests and all(
+                p["collapse"] == "urlkey" for p in fetch_requests
+            )
         assert output.read_text(encoding="utf-8") == ""
 
 
 @pytest.mark.parametrize("matching_profile", [False, True])
-def test_case_sensitive_manual_resume_requires_matching_profile(
+def test_case_sensitive_resume_requires_matching_profile(
     tmp_path, monkeypatch, matching_profile
 ):
     cache = str(tmp_path / "cache.db")
@@ -4731,21 +4700,30 @@ def test_case_sensitive_manual_resume_requires_matching_profile(
 
     def request(_session, _url, params, _headers, **_kwargs):
         requests_seen.append(dict(params))
-        return _json_response([["https://example.com/Page"]])
+        if "showNumPages" in params:
+            return _json_response(0)
+        return _resumekey_json_response(
+            [["original", "statuscode"], ["https://example.com/Page", "200"]]
+        )
 
     monkeypatch.setattr(waygap, "_get_with_retries", request)
-    if not matching_profile:
-        with pytest.raises(CacheError):
-            ensure_archived_db(TARGET, cache, key_opts=opts, initial_resume_key="KEY1")
-        assert requests_seen == []
-    else:
-        ensure_archived_db(TARGET, cache, key_opts=opts, initial_resume_key="KEY1")
+    ensure_archived_db(TARGET, cache, key_opts=opts)
+    if matching_profile:
         assert requests_seen[0]["resumeKey"] == "KEY1"
+        assert "collapse" not in requests_seen[0]
+        assert "filter" not in requests_seen[0]
+        assert requests_seen[0]["fl"] == "original,statuscode"
+    else:
+        # Another key profile rebuilds the cache and fetches from the beginning.
+        assert "showNumPages" in requests_seen[0]
         assert requests_seen[0]["collapse"] == "original"
-        with contextlib.closing(sqlite3.connect(cache)) as conn:
-            assert conn.execute("SELECT key FROM archived").fetchall() == [
-                ("com,example)/Page",)
-            ]
+        assert "resumeKey" not in requests_seen[1]
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert conn.execute("SELECT key FROM archived").fetchall() == [
+            ("com,example)/Page",)
+        ]
+        assert read_meta(conn)["key_profile"] == key_profile(opts)
+        assert read_meta(conn)["completed"] == "1"
 
 
 @pytest.mark.parametrize("mode", ["resumekey", "pagination", "matching"])
@@ -4783,9 +4761,13 @@ def test_progress_warnings_redraw_bar_and_restore_logging(
         params = params or {}
         if "showNumPages" in params:
             return (
-                _no_pagination_response() if mode == "resumekey" else _json_response(1)
+                _no_pagination_response()
+                if mode == "resumekey"
+                else _resumekey_json_response(1)
             )
-        return _json_response([["original"], [BAD_PORT_URL], ["http://example.com/a"]])
+        return _resumekey_json_response(
+            [["original"], [BAD_PORT_URL], ["http://example.com/a"]]
+        )
 
     cache = str(tmp_path / "cache.db")
     input_file = tmp_path / "input.txt"
@@ -4827,7 +4809,7 @@ def test_progress_warnings_redraw_bar_and_restore_logging(
     file_handler.close()
 
 
-@pytest.mark.parametrize("stop", ["failure", "interrupt"])
+@pytest.mark.parametrize("stop", ["failure", "truncated_json", "interrupt"])
 def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop):
     server = _ResumeKeyCdx(_one_capture_rows(5))
     server_key = server.key_for(2)
@@ -4842,6 +4824,8 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
         sent.append(key)
         if stop == "failure":
             raise requests.exceptions.ConnectionError("down")
+        if stop == "truncated_json":
+            return _truncated_json_response()
         raise KeyboardInterrupt
 
     session = MagicMock()
@@ -4868,20 +4852,795 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
     )
 
     with caplog.at_level(logging.INFO, logger="waygap"):
-        assert main() == (1 if stop == "failure" else 130)
+        assert main() == (130 if stop == "interrupt" else 1)
 
     assert sent
-    assert "Unexpected error" not in caplog.text
-    assert f"  --resume-key {server_key}" in [r.getMessage() for r in caplog.records]
+    if stop == "interrupt":
+        expected = ["Interrupted. Re-run the same command to resume."]
+    else:
+        problem = {
+            "failure": "CDX API fetch error (max retries reached): down",
+            "truncated_json": "Invalid JSON response (max retries reached)",
+        }[stop]
+        expected = [
+            "Fetched rows stored (2 unique URLs).",
+            f"CDX API fetch error: {problem}",
+            f"Failed at resumeKey={server_key}. Re-run the same command to resume.",
+        ]
+    assert _error_messages(caplog.records) == expected
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
     assert meta.get("resume_key") == server_key
     assert meta["completed"] == "0"
 
 
-@pytest.mark.parametrize("mode", ["fallback", "manual_resume"])
+_P = [f"http://example.com/p{i}" for i in range(1, 6)]
+_P12_THEN_KEY1 = [["original"], [_P[0]], [_P[1]], [], ["KEY1"]]
+_P34_THEN_KEY1 = [["original"], [_P[2]], [_P[3]], [], ["KEY1"]]
+_P34_LAST = [["original"], [_P[2]], [_P[3]]]
+
+
+def _resumekey_route(responses):
+    """Session.get for a resumeKey fetch: showNumPages gets HTTP 400, and a
+    request with resumeKey K gets responses[K] (a payload or a response factory).
+    """
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if "showNumPages" in params:
+            return _no_pagination_response()
+        response = responses[params.get("resumeKey")]
+        return response() if callable(response) else _resumekey_json_response(response)
+
+    return get
+
+
+def _run_resumekey_cli(tmp_path, monkeypatch, get, *options, cache=None):
+    session = MagicMock()
+    session.get.side_effect = get
+    monkeypatch.setattr("requests.Session", MagicMock(return_value=session))
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text(_P[0] + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "waygap.py",
+            TARGET,
+            "--input",
+            str(input_file),
+            "--output",
+            str(tmp_path / "not_archived.txt"),
+            "--cache",
+            str(cache or tmp_path / "cache.db"),
+            "--limit",
+            "2",
+            *options,
+        ],
+    )
+    return main()
+
+
+def _cache_state(cache):
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        keys = {r[0] for r in conn.execute("SELECT key FROM archived;")}
+        return keys, read_meta(conn)
+
+
+def _make_resumekey_cache(cache, resume_key, urls):
+    """A cache left by an earlier resumeKey fetch that stopped at `resume_key`."""
+    conn = open_db(str(cache))
+    try:
+        write_meta(
+            conn,
+            {
+                **expected_meta(TARGET, {}, None),
+                "completed": "0",
+                "mode": "resumekey",
+                "resumekey_v": RESUMEKEY_FETCH_VERSION,
+                "resume_key": resume_key,
+            },
+        )
+        insert_urls(conn, [normalize_key(u) for u in urls])
+    finally:
+        conn.close()
+
+
+class _Killed(BaseException):
+    """Ends a run without its error handling, as a killed process would."""
+
+
+@pytest.mark.parametrize("stop", ["request_failure", "interrupt", "kill", "refresh"])
+def test_resumekey_rerun_resumes_from_saved_key(tmp_path, monkeypatch, caplog, stop):
+    server = _ResumeKeyCdx(_one_capture_rows(4))
+    key1 = server.key_for(2)
+    cache = tmp_path / "cache.db"
+    killed = tmp_path / "killed.db"
+    states = []
+    failing = True
+    sent: list[str | None] = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        sent.append(
+            "showNumPages" if "showNumPages" in params else params.get("resumeKey")
+        )
+        if failing and params.get("resumeKey") is not None:
+            # The second request: read the cache from another connection, then stop.
+            if not states:
+                states.append(_cache_state(cache))
+            if stop == "kill":
+                # Keep the file as it is, before any cleanup of the run.
+                shutil.copyfile(cache, killed)
+                raise _Killed
+            if stop == "interrupt":
+                raise KeyboardInterrupt
+            raise requests.exceptions.ConnectionError("down")
+        return server.get(url, params)
+
+    monkeypatch.setattr("waygap.time.sleep", MagicMock())
+    if stop == "kill":
+        with pytest.raises(_Killed):
+            _run_resumekey_cli(tmp_path, monkeypatch, get)
+    else:
+        code = _run_resumekey_cli(tmp_path, monkeypatch, get)
+        assert code == (130 if stop == "interrupt" else 1)
+    keys, meta = states[0]
+    assert meta.get("resume_key") == key1
+    assert keys == {normalize_key(u) for u in _P[:2]}
+
+    failing = False
+    sent.clear()
+    caplog.clear()
+    rerun_cache = killed if stop == "kill" else cache
+    options = ["--refresh"] if stop == "refresh" else []
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert (
+            _run_resumekey_cli(tmp_path, monkeypatch, get, *options, cache=rerun_cache)
+            == 0
+        )
+    if stop == "refresh":
+        assert sent[:2] == ["showNumPages", None]
+        assert not any("Resuming from resumeKey" in m for m in caplog.messages)
+    else:
+        assert f"Resuming from resumeKey: {key1}" in caplog.messages
+        assert "showNumPages" not in sent
+        urlkey, _, _ = server.rows[2]
+        assert _read_cdx_resume_key(sent[0]) == (urlkey, "20240102235959")
+    assert server.bad_keys == []
+    keys, meta = _cache_state(rerun_cache)
+    assert keys == server.keys()
+    assert meta["completed"] == "1"
+
+
+@pytest.mark.parametrize("second_interrupt", ["flush", "key_write"])
+def test_resumekey_second_interrupt_keeps_boundary_key(
+    tmp_path, monkeypatch, caplog, second_interrupt
+):
+    if second_interrupt == "flush":
+        # Ctrl+C while p4 is processed, then again while the rows are saved.
+        responses = {None: _P12_THEN_KEY1, "KEY1": _P34_LAST}
+        normalize = waygap._try_normalize_key
+        insert = waygap.insert_urls
+
+        def normalize_row(url, options, context):
+            if url == _P[3]:
+                raise KeyboardInterrupt
+            return normalize(url, options, context)
+
+        def store(conn, keys):
+            if normalize_key(_P[2]) in keys:
+                raise KeyboardInterrupt
+            return insert(conn, keys)
+
+        monkeypatch.setattr(waygap, "_try_normalize_key", normalize_row)
+        monkeypatch.setattr(waygap, "insert_urls", store)
+    else:
+        responses = {
+            None: _P12_THEN_KEY1,
+            "KEY1": [["original"], [_P[2]], [_P[3]], [], ["KEY2"]],
+            "KEY2": [["original"], [_P[4]]],
+        }
+        write = waygap.write_meta
+
+        def write_checkpoint(conn, values):
+            if values == {"resume_key": "KEY2"}:
+                raise KeyboardInterrupt
+            return write(conn, values)
+
+        monkeypatch.setattr(waygap, "write_meta", write_checkpoint)
+
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert (
+            _run_resumekey_cli(tmp_path, monkeypatch, _resumekey_route(responses))
+            == 130
+        )
+    assert _error_messages(caplog.records) == [
+        "Interrupted. Re-run the same command to resume."
+    ]
+    _, meta = _cache_state(tmp_path / "cache.db")
+    assert meta.get("resume_key") == "KEY1"
+
+
+@pytest.mark.parametrize(
+    "written, refresh", [(True, False), (True, True), (False, True)]
+)
+def test_resumekey_interrupt_while_saving_first_key_gives_neutral_hint(
+    tmp_path, monkeypatch, caplog, written, refresh
+):
+    server = _ResumeKeyCdx(_one_capture_rows(4))
+    key1 = server.key_for(2)
+    cache = tmp_path / "cache.db"
+    sent: list[str | None] = []
+    stopping = True
+    write = waygap.write_meta
+
+    def write_checkpoint(conn, values):
+        if stopping and "resume_key" in values:
+            if written:
+                # The key is committed, and Ctrl+C arrives before it is tracked.
+                write(conn, values)
+            raise KeyboardInterrupt
+        return write(conn, values)
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        sent.append(
+            "showNumPages" if "showNumPages" in params else params.get("resumeKey")
+        )
+        return server.get(url, params)
+
+    monkeypatch.setattr(waygap, "write_meta", write_checkpoint)
+    options = ["--refresh"] if refresh else []
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, get, *options) == 130
+    assert _error_messages(caplog.records) == [
+        "Interrupted while saving progress. Remove --refresh and re-run the command."
+        if refresh
+        else "Interrupted while saving progress. Re-run the same command."
+    ]
+    _, meta = _cache_state(cache)
+    assert meta.get("resume_key") == (key1 if written else None)
+    if not written:
+        return
+
+    # Re-run as the hint says: without --refresh.
+    stopping = False
+    sent.clear()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 0
+    assert f"Resuming from resumeKey: {key1}" in caplog.messages
+    assert "showNumPages" not in sent
+    urlkey, _, _ = server.rows[2]
+    assert _read_cdx_resume_key(sent[0]) == (urlkey, "20240102235959")
+    assert server.bad_keys == []
+    keys, meta = _cache_state(cache)
+    assert keys == server.keys()
+    assert meta["completed"] == "1"
+
+
+_NON_REQUEST_ERRORS = {
+    "repeated_key": {None: _P12_THEN_KEY1, "KEY1": _P34_THEN_KEY1},
+    "dict": {None: _P12_THEN_KEY1, "KEY1": {"error": "unexpected"}},
+    # A lambda, as _truncated_json_response is defined further down.
+    "truncated_json": {
+        None: _P12_THEN_KEY1,
+        "KEY1": lambda: _truncated_json_response(),
+    },
+    "first_dict": {None: {"error": "unexpected"}},
+    # Resumed from the saved KEY1, and the server returns KEY1 again.
+    "resumed_repeated_key": {"KEY1": _P34_THEN_KEY1},
+}
+
+_NON_REQUEST_ERROR_MESSAGES = {
+    "repeated_key": (
+        2,
+        "Previously seen resumeKey returned again: KEY1. The fetch was aborted.",
+    ),
+    "dict": (2, "CDX API returned unexpected type: dict"),
+    "truncated_json": (
+        2,
+        "CDX API fetch error: Invalid JSON response (max retries reached)",
+    ),
+    "first_dict": (0, "CDX API returned unexpected type: dict"),
+    "resumed_repeated_key": (
+        4,
+        "resumeKey cycle detected (request side): KEY1. The fetch was aborted.",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case, no_cache",
+    [
+        ("repeated_key", False),
+        ("repeated_key", True),
+        ("dict", False),
+        ("dict", True),
+        ("truncated_json", False),
+        ("truncated_json", True),
+        ("first_dict", False),
+        ("resumed_repeated_key", False),
+    ],
+)
+def test_resumekey_non_request_error_hints_kept_key(
+    tmp_path, monkeypatch, caplog, case, no_cache
+):
+    cache = tmp_path / "cache.db"
+    options = ["--no-cache"] if no_cache else []
+    if case == "resumed_repeated_key":
+        _make_resumekey_cache(cache, "KEY1", _P[:2])
+    monkeypatch.setattr("waygap.time.sleep", MagicMock())
+
+    route = _resumekey_route(_NON_REQUEST_ERRORS[case])
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, route, *options) == 1
+
+    stored, message = _NON_REQUEST_ERROR_MESSAGES[case]
+    if no_cache:
+        hint = (
+            "Re-run the same command to start from the beginning. "
+            "Omit --no-cache on future runs to retain progress."
+        )
+    elif case == "first_dict":
+        hint = "Re-run the same command to start from the beginning."
+    else:
+        hint = "Failed at resumeKey=KEY1. Re-run the same command to resume."
+        _, meta = _cache_state(cache)
+        assert meta.get("resume_key") == "KEY1"
+    assert _error_messages(caplog.records) == [
+        f"Fetched rows stored ({stored} unique URLs).",
+        message,
+        hint,
+    ]
+
+
+@pytest.mark.parametrize("option", ["normal", "refresh", "no_cache"])
+@pytest.mark.parametrize("failure", ["rows", "completed"])
+def test_resumekey_cache_write_failure_hints_kept_key(
+    tmp_path, monkeypatch, caplog, failure, option
+):
+    cache = tmp_path / "cache.db"
+    temp_dbs = []
+    mkstemp = tempfile.mkstemp
+
+    def record_temp_db(**kwargs):
+        fd, path = mkstemp(**kwargs)
+        temp_dbs.append(path)
+        return fd, path
+
+    monkeypatch.setattr(waygap.tempfile, "mkstemp", record_temp_db)
+    if failure == "rows":
+        insert = waygap.insert_urls
+
+        def store(conn, keys):
+            if normalize_key(_P[2]) in keys:
+                raise sqlite3.OperationalError("disk full")
+            return insert(conn, keys)
+
+        monkeypatch.setattr(waygap, "insert_urls", store)
+    else:
+        complete = waygap.set_completed
+
+        def set_completed(conn, done=True):
+            if done:
+                raise sqlite3.OperationalError("disk full")
+            complete(conn, done)
+
+        monkeypatch.setattr(waygap, "set_completed", set_completed)
+
+    route = _resumekey_route({None: _P12_THEN_KEY1, "KEY1": _P34_LAST})
+    options = [] if option == "normal" else ["--" + option.replace("_", "-")]
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, route, *options) == 1
+
+    used = temp_dbs[0] if option == "no_cache" else cache
+    expected = [
+        f"Cache database error for {used}: disk full. "
+        "If the cache is corrupt, use --refresh to rebuild it."
+    ]
+    if option == "normal":
+        expected.append("Otherwise, re-run the same command to resume.")
+    elif option == "refresh":
+        expected.append("Otherwise, remove --refresh and re-run the command to resume.")
+    assert _error_messages(caplog.records) == expected
+    if option != "no_cache":
+        keys, meta = _cache_state(cache)
+        assert meta.get("resume_key") == "KEY1"
+        stored = _P[:2] if failure == "rows" else _P[:4]
+        assert keys == {normalize_key(u) for u in stored}
+
+
+@pytest.mark.parametrize(
+    "resumekey_v, resume_key",
+    [
+        (None, None),
+        (RESUMEKEY_FETCH_VERSION, None),
+        ("2", "KEY1"),
+        ("3", "KEY1"),
+        ("4", "KEY1"),
+    ],
+)
+def test_rerun_without_verified_key_starts_from_beginning(
+    tmp_path, monkeypatch, resumekey_v, resume_key
+):
+    cache = tmp_path / "cache.db"
+    conn = open_db(str(cache))
+    try:
+        meta = {
+            **expected_meta(TARGET, {}, None),
+            "completed": "0",
+            "mode": "resumekey",
+        }
+        if resumekey_v is not None:
+            meta["resumekey_v"] = resumekey_v
+        if resume_key is not None:
+            meta["resume_key"] = resume_key
+        write_meta(conn, meta)
+        insert_urls(conn, [normalize_key("http://example.com/old")])
+    finally:
+        conn.close()
+    sent: list[str | None] = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if "showNumPages" in params:
+            sent.append("showNumPages")
+            return _no_pagination_response()
+        sent.append(params.get("resumeKey"))
+        return _resumekey_json_response([["original"], [_P[2]]])
+
+    assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 0
+
+    assert sent == ["showNumPages", None]
+    keys, meta = _cache_state(cache)
+    assert keys == {normalize_key(u) for u in ["http://example.com/old", _P[2]]}
+    assert meta["completed"] == "1"
+    assert meta["resumekey_v"] == RESUMEKEY_FETCH_VERSION
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_resumekey_progress_and_logs_count_unique_urls(
+    tmp_path, monkeypatch, caplog, resumed, fail
+):
+    cache = tmp_path / "cache.db"
+    if resumed:
+        _make_resumekey_cache(cache, "KEY1", _P[:2])
+    # Each HTTP 200 capture of a URL comes back as its own row.
+    after_key1 = [["original"], [_P[1]], [_P[2]], [_P[2]], [_P[2]], [_P[3]]]
+    responses: dict[str | None, object] = {
+        None: [["original"], [_P[0]], [_P[0]], [_P[1]], [], ["KEY1"]],
+        "KEY1": after_key1,
+    }
+    if fail:
+        responses["KEY1"] = [*after_key1, [], ["KEY2"]]
+        responses["KEY2"] = {"error": "unexpected"}
+    session = MagicMock()
+    session.get.side_effect = _resumekey_route(responses)
+    monkeypatch.setattr("requests.Session", MagicMock(return_value=session))
+
+    with (
+        patch("waygap.tqdm") as progress,
+        caplog.at_level(logging.INFO, logger="waygap"),
+    ):
+        if fail:
+            with pytest.raises(CDXAPIError):
+                ensure_archived_db(TARGET, str(cache))
+        else:
+            ensure_archived_db(TARGET, str(cache))
+
+    bar_options = progress.call_args.kwargs
+    bar = progress.return_value.__enter__.return_value
+    updates = sum(call.args[0] for call in bar.update.call_args_list)
+    assert bar_options.get("initial", 0) + updates == 4
+    assert bar_options["unit"] == "url"
+    if fail:
+        assert "Fetched rows stored (4 unique URLs)." in caplog.messages
+    else:
+        assert "All chunks fetched successfully (4 unique URLs)" in caplog.messages
+
+
+def test_pagination_cache_error_ignores_old_resume_key(tmp_path, monkeypatch, caplog):
+    cache = tmp_path / "cache.db"
+    _make_resumekey_cache(cache, "KEY1", _P[:2])
+    conn = open_db(str(cache))
+    try:
+        write_meta(conn, {"mode": "pagination", "num_pages": "1"})
+    finally:
+        conn.close()
+    sent = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        sent.append(dict(params))
+        if "showNumPages" in params:
+            return _json_response(1)
+        return _json_response([["original"], [_P[2]]])
+
+    monkeypatch.setattr(
+        waygap,
+        "insert_urls",
+        MagicMock(side_effect=sqlite3.OperationalError("disk full")),
+    )
+    with _join_new_threads(), caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, get, "--workers", "1") == 1
+
+    assert "showNumPages" in sent[0]
+    assert [p.get("page") for p in sent[1:]] == [0]
+    assert not any("resumeKey" in p for p in sent)
+    assert _error_messages(caplog.records) == [
+        f"Cache database error for {cache}: disk full. "
+        "If the cache is corrupt, use --refresh to rebuild it."
+    ]
+    _, meta = _cache_state(cache)
+    assert meta.get("resume_key") == "KEY1"
+    assert meta["mode"] == "pagination"
+
+
+def _empty_200_response():
+    """A 200 JSON response with an empty body."""
+    m = MagicMock()
+    m.status_code = 200
+    m.headers = {"Content-Type": "application/json"}
+    m.content = b""
+    m.text = ""
+    m.raise_for_status.return_value = None
+    return m
+
+
+def _truncated_json_response():
+    """A 200 JSON response whose body was cut off partway."""
+    text = '[["original"],["http://a.example/"'
+    m = MagicMock()
+    m.status_code = 200
+    m.headers = {"Content-Type": "application/json"}
+    m.content = text.encode("utf-8")
+    m.text = text
+    m.json.side_effect = requests.exceptions.JSONDecodeError(
+        "Expecting ',' delimiter", text, 34
+    )
+    m.raise_for_status.return_value = None
+    return m
+
+
+_TEMPORARY_FAILURES = {
+    "500": lambda: _status_response(500),
+    "502": lambda: _status_response(502),
+    "503": lambda: _status_response(503),
+    "504": lambda: _status_response(504),
+    "connection_error": lambda: requests.exceptions.ConnectionError("refused"),
+    "timeout": lambda: requests.exceptions.ReadTimeout("timed out"),
+    "dropped": lambda: requests.exceptions.ChunkedEncodingError("Connection broken"),
+    "empty_200": _empty_200_response,
+    "html_200": _html_response,
+    "truncated_json_200": _truncated_json_response,
+}
+
+
+@pytest.mark.parametrize("failure", list(_TEMPORARY_FAILURES))
+@pytest.mark.parametrize("failures", [5, 6], ids=["5_failures", "6_failures"])
+def test_temporary_failure_retried_5_times(monkeypatch, caplog, failure, failures):
+    ok = _json_response([["original"]])
+    session = MagicMock()
+    session.get.side_effect = [
+        _TEMPORARY_FAILURES[failure]() for _ in range(failures)
+    ] + [ok]
+    sleep = MagicMock()
+    limiter = MagicMock()
+    monkeypatch.setattr("waygap.time.sleep", sleep)
+    monkeypatch.setattr(waygap, "_CDX_LIMITER", limiter)
+
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        if failures == 5:
+            assert _get_with_retries(session, "https://example.invalid/", {}, {}) is ok
+        else:
+            with pytest.raises(CDXAPIError, match=re.escape("(max retries reached)")):
+                _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    assert session.get.call_count == 6
+    assert [c.args[0] for c in sleep.call_args_list] == [10, 20, 40, 80, 160]
+    limiter.pause.assert_not_called()
+    events = []
+    for record in caplog.records:
+        message = record.getMessage()
+        events += [
+            f"attempt {n}" for n in re.findall(r"\(attempt (\d+/\d+)\)", message)
+        ]
+        if message.startswith("Retrying in"):
+            events.append(f"{record.levelname}: {message}")
+    expected = []
+    for n, wait in zip(range(1, 6), (10, 20, 40, 80, 160), strict=True):
+        expected += [f"attempt {n}/6", f"INFO: Retrying in {wait} s"]
+    if failures == 6:
+        expected.append("attempt 6/6")
+    assert events == expected
+
+
+@pytest.mark.parametrize(
+    ("failing", "failure"),
+    [
+        ("showNumPages", lambda: _status_response(503)),
+        ("page", lambda: _status_response(504)),
+        (
+            "resumeKey",
+            lambda: requests.exceptions.ChunkedEncodingError("Connection broken"),
+        ),
+        ("page", _truncated_json_response),
+        ("resumeKey", _truncated_json_response),
+    ],
+    ids=[
+        "showNumPages_503",
+        "page_504",
+        "resumeKey_dropped",
+        "page_truncated_json",
+        "resumeKey_truncated_json",
+    ],
+)
+def test_fetch_completes_after_5_failures(tmp_path, monkeypatch, failing, failure):
+    archived = "http://example.com/a"
+    missing = "http://example.com/b"
+    sent = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if "showNumPages" in params:
+            kind = "showNumPages"
+        elif "page" in params:
+            kind = "page"
+        else:
+            kind = "resumeKey"
+        sent.append(kind)
+        if kind == failing and sent.count(kind) <= 5:
+            outcome = failure()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        if kind == "showNumPages":
+            if failing == "resumeKey":
+                return _no_pagination_response()
+            return _json_response(1)
+        if kind == "resumeKey":
+            return _resumekey_json_response([["original"], [archived]])
+        return _json_response([["original"], [archived]])
+
+    session = MagicMock()
+    session.get.side_effect = get
+    monkeypatch.setattr("requests.Session", MagicMock(return_value=session))
+    monkeypatch.setattr(waygap, "_pause", MagicMock())
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text(f"{archived}\n{missing}\n", encoding="utf-8")
+    output = tmp_path / "not_archived.txt"
+    cache = tmp_path / "cache.db"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "waygap.py",
+            TARGET,
+            "--input",
+            str(input_file),
+            "--output",
+            str(output),
+            "--cache",
+            str(cache),
+        ],
+    )
+
+    assert main() == 0
+
+    assert sent.count(failing) == 6
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert read_meta(conn)["completed"] == "1"
+    assert output.read_text(encoding="utf-8").splitlines() == [missing]
+
+
+@pytest.mark.parametrize("status", [403, 404, 501])
+@pytest.mark.parametrize(
+    ("outages", "sends", "sleeps", "attempts"),
+    [
+        (0, 3, [1, 2], ["1/3", "2/3", "3/3"]),
+        (1, 3, [10, 2], ["2/3", "3/3"]),
+        (3, 4, [10, 20, 40], ["4/4"]),
+    ],
+    ids=["no_503", "one_503", "three_503"],
+)
+def test_other_errors_keep_2_retries(
+    monkeypatch, caplog, status, outages, sends, sleeps, attempts
+):
+    session = MagicMock()
+    session.get.side_effect = (
+        [_status_response(503) for _ in range(outages)]
+        + [_status_response(status) for _ in range(3)]
+        + [_json_response([["original"]])]
+    )
+    sleep = MagicMock()
+    monkeypatch.setattr("waygap.time.sleep", sleep)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="waygap"),
+        pytest.raises(CDXAPIError, match=re.escape("(max retries reached)")),
+    ):
+        _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    assert session.get.call_count == sends
+    assert [c.args[0] for c in sleep.call_args_list] == sleeps
+    assert [
+        n
+        for record in caplog.records
+        if f"{status} Client Error" in record.getMessage()
+        for n in re.findall(r"\(attempt (\d+/\d+)\)", record.getMessage())
+    ] == attempts
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--ref"],
+        ["--no-c"],
+        ["--work", "1"],
+        ["--lim", "10"],
+        ["--batch-s", "1"],
+    ],
+)
+def test_long_option_prefixes_stop_before_cache_work(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], options: list[str]
+):
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("https://example.com/a\n", encoding="utf-8")
+    cache_file = tmp_path / "cache.db"
+    cache_file.write_bytes(b"existing cache")
+    output_file = tmp_path / "missing.txt"
+    arguments = [
+        "waygap",
+        "https://example.com/*",
+        "--input",
+        str(input_file),
+        "--cache",
+        str(cache_file),
+        "--output",
+        str(output_file),
+        *options,
+    ]
+    with (
+        patch("sys.argv", arguments),
+        patch(
+            "waygap.ensure_archived_db", side_effect=AssertionError("fetch started")
+        ) as fetch,
+        patch(
+            "waygap.tempfile.mkstemp",
+            side_effect=AssertionError("temporary cache created"),
+        ) as temporary,
+        pytest.raises(SystemExit) as caught,
+    ):
+        waygap.main()
+    assert caught.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+    fetch.assert_not_called()
+    temporary.assert_not_called()
+    assert cache_file.read_bytes() == b"existing cache"
+    assert not output_file.exists()
+
+
+@pytest.mark.parametrize("option", ["--refresh", "--no-cache"])
+def test_exact_cache_options_still_reach_fetch(tmp_path: Path, option: str):
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("https://example.com/a\n", encoding="utf-8")
+    with (
+        patch(
+            "sys.argv",
+            ["waygap", "https://example.com/*", "--input", str(input_file), option],
+        ),
+        patch(
+            "waygap.ensure_archived_db", side_effect=CacheError("offline stop")
+        ) as fetch,
+    ):
+        assert waygap.main() == 1
+    fetch.assert_called_once()
+
+
+@pytest.mark.parametrize("resumed", [False, True])
 @pytest.mark.parametrize(("options", "limit"), [([], 10000), (["--limit", "500"], 500)])
-def test_resumekey_requests_send_limit(tmp_path, mode, options, limit):
+def test_resumekey_requests_send_limit(tmp_path, resumed, options, limit):
     cache = tmp_path / "cache.db"
     input_file = tmp_path / "urls.txt"
     input_file.write_text("http://a.example/\n", encoding="utf-8")
@@ -4896,34 +5655,22 @@ def test_resumekey_requests_send_limit(tmp_path, mode, options, limit):
         str(cache),
         *options,
     ]
-    if mode == "manual_resume":
-        conn = open_db(str(cache))
-        write_meta(
-            conn,
-            {
-                **expected_meta(TARGET, {}, None),
-                "completed": "0",
-                "mode": "resumekey",
-                "resumekey_v": RESUMEKEY_FETCH_VERSION,
-                "resume_key": "KEY1",
-            },
-        )
-        conn.close()
-        argv += ["--resume-key", "KEY1"]
+    if resumed:
+        _make_resumekey_cache(cache, "KEY1", [])
     chunks = [
         [["original"], ["http://a.example/"], [], ["KEY2"]],
         [["original"], ["http://b.example/"]],
     ]
-    sent: list[int | None] = []
+    sent: list[tuple[str | None, int | None]] = []
 
     def route(url, params=None, headers=None, timeout=None):
         params = params or {}
         if "showNumPages" in params:
             return _no_pagination_response()
-        sent.append(params.get("limit"))
-        return _json_response(chunks[len(sent) - 1])
+        sent.append((params.get("resumeKey"), params.get("limit")))
+        return _resumekey_json_response(chunks[len(sent) - 1])
 
     with patch("requests.Session") as session, patch("sys.argv", argv):
         session.return_value.get.side_effect = route
         assert main() == 0
-    assert sent == [limit, limit]
+    assert sent == [("KEY1" if resumed else None, limit), ("KEY2", limit)]
