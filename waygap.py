@@ -86,12 +86,15 @@ LOOKUP_BATCH_SIZE = 500
 INSERT_CHUNK_SIZE = 10000
 
 CDX_FILTER = "statuscode:200"
-# Lenient (default) mode collapses variants server-side with collapse=urlkey.
-# Strict mode collapses only repeated captures of the same original spelling
-# (collapse=original); the set of distinct original spellings is unaffected.
+# Pagination collapses variants server-side: lenient (default) mode with
+# collapse=urlkey; strict mode collapses only repeated captures of the same
+# original spelling (collapse=original), so the set of distinct original
+# spellings is unaffected. The resumeKey fallback sends neither CDX_FILTER
+# nor collapse.
 CDX_COLLAPSE = "urlkey"
 CDX_COLLAPSE_STRICT = "original"
-# NOTE: timestamp is intentionally NOT fetched (fl=original only).
+# NOTE: timestamp is intentionally NOT fetched: pagination fetches only
+# `original`, and the resumeKey fallback adds only `statuscode`.
 # The `timestamp` column may be added in a future schema version
 # if time-based features are ever needed.
 CDX_FL = "original"
@@ -317,7 +320,7 @@ def build_key_opts(
     (host_massage=False); --no-ignore-protocol keeps the scheme in the
     key (with_scheme=True); --no-ignore-case preserves path and query case.
     Any non-empty opts activates strict mode
-    (collapse=original instead of urlkey).
+    (pagination uses collapse=original instead of urlkey).
     """
     opts: dict[str, Any] = {}
     if not ignore_www:
@@ -1369,7 +1372,7 @@ def ensure_archived_db(
     """Build (or reuse/resume) the SQLite archived-URL cache. Returns db path.
 
     Lenient mode (empty key_opts == surt defaults) adds collapse=urlkey to
-    the CDX queries; strict mode (any non-default flags) adds
+    the pagination queries; strict mode (any non-default flags) adds
     collapse=original, which only folds repeated captures of identical
     original spellings. The key profile is part of the cache identity.
     """
