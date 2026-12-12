@@ -1070,7 +1070,6 @@ def fetch_resumekey_rows(
     target_url: str,
     initial_resume_key: str | None,
     limit: int | None,
-    collapse: str | None,
     session: requests.Session,
     headers: dict,
     progress: _ResumeKeyProgress | None = None,
@@ -1092,7 +1091,6 @@ def fetch_resumekey_rows(
     params = _cdx_params(
         target_url,
         limit=limit,
-        collapse=None,
         status_filter=None,
         fields=RESUMEKEY_FL,
     )
@@ -1458,7 +1456,6 @@ def ensure_archived_db(
                 target_url,
                 saved_key,
                 limit,
-                collapse,
                 session,
                 headers,
                 progress,
@@ -1491,7 +1488,7 @@ def ensure_archived_db(
             )
             progress = _ResumeKeyProgress()
             gen = fetch_resumekey_rows(
-                target_url, None, limit, collapse, session, headers, progress
+                target_url, None, limit, session, headers, progress
             )
             inserted, saved_key = _store_resumekey_rows(
                 conn, cache_file, gen, key_opts, progress, None

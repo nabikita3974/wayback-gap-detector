@@ -1018,7 +1018,7 @@ class TestCdxRateLimit429(unittest.TestCase):
             patch("waygap._CDX_LIMITER"),
             self.assertRaises(waygap.ResumeKeyRequestError) as cm,
         ):
-            _drain(fetch_resumekey_rows(TARGET, None, None, None, mock_session, {}))
+            _drain(fetch_resumekey_rows(TARGET, None, None, mock_session, {}))
 
         self.assertEqual(cm.exception.resume_key, "KEY1")
         self.assertIn("429", str(cm.exception))
@@ -1385,7 +1385,7 @@ class TestCdx5xxRetry(unittest.TestCase):
             patch("waygap._CDX_LIMITER"),
             self.assertRaises(waygap.ResumeKeyRequestError) as cm,
         ):
-            _drain(fetch_resumekey_rows(TARGET, None, None, None, mock_session, {}))
+            _drain(fetch_resumekey_rows(TARGET, None, None, mock_session, {}))
 
         self.assertEqual(cm.exception.resume_key, "KEY1")
         self.assertIn("241", str(cm.exception))
@@ -1658,9 +1658,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         ]
 
         rows, _ = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, 2, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, 2, mock_session, {})
         )
 
         self.assertEqual(
@@ -1689,9 +1687,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         ]
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
         self.assertEqual(
@@ -1718,9 +1714,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         )
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
         self.assertEqual(
@@ -1736,9 +1730,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         mock_session.get.return_value = _json_response([["original", "statuscode"]])
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
         self.assertEqual(rows, [])
@@ -1760,9 +1752,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         )
 
         rows, last_key = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
         self.assertEqual(rows, [["http://a.example/", "200"]])
@@ -1783,7 +1773,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         with self.assertRaises(CDXAPIError):
             _drain(
                 fetch_resumekey_rows(
-                    "http://example.com/*", None, None, None, mock_session, {}
+                    "http://example.com/*", None, None, mock_session, {}
                 )
             )
 
@@ -1797,7 +1787,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         with self.assertRaises(CDXAPIError):
             _drain(
                 fetch_resumekey_rows(
-                    "http://example.com/*", "KEY0", None, None, mock_session, {}
+                    "http://example.com/*", "KEY0", None, mock_session, {}
                 )
             )
         self.assertEqual(mock_session.get.call_count, 1)
@@ -1814,9 +1804,7 @@ class TestFetchResumeKeyRows(unittest.TestCase):
         ]
 
         rows, _ = _drain(
-            fetch_resumekey_rows(
-                "http://example.com/*", None, None, None, mock_session, {}
-            )
+            fetch_resumekey_rows("http://example.com/*", None, None, mock_session, {})
         )
 
         self.assertEqual(
