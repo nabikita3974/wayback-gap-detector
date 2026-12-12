@@ -2739,6 +2739,121 @@ class TestMainInterrupt(unittest.TestCase):
                 self.assertEqual([r.getMessage() for r in logs.records], [message])
 
 
+@pytest.mark.parametrize("key_opts", [{}, {"host_massage": False}])
+def test_forced_resumekey_bypasses_pagination(
+    tmp_path: Path, key_opts: dict[str, bool]
+):
+    cache = str(tmp_path / "cache.db")
+    with (
+        patch("requests.Session") as session_cls,
+        patch("waygap._CDX_LIMITER"),
+        patch("waygap.get_num_pages", return_value=3) as page_probe,
+        patch("waygap._fetch_pages_parallel") as pages,
+    ):
+        session_cls.return_value.get.return_value = _json_response(
+            [["original"], ["https://example.com/a"]]
+        )
+        ensure_archived_db(
+            TARGET,
+            cache,
+            key_opts=key_opts,
+            limit=10,
+            page_size=7,
+            workers=4,
+            fetch_mode="resume-key",
+        )
+        page_probe.assert_not_called()
+        pages.assert_not_called()
+        params = session_cls.return_value.get.call_args.kwargs["params"]
+        assert params["limit"] == 10
+        assert "page" not in params
+        assert "pageSize" not in params
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert count_archived(conn) == 1
+        assert read_meta(conn)["mode"] == "resumekey"
+        assert read_meta(conn)["completed"] == "1"
+
+
+@pytest.mark.parametrize("mode", ["pagination", "resumekey"])
+def test_forced_resumekey_reuses_completed_cache(tmp_path: Path, mode: str):
+    cache = str(tmp_path / "cache.db")
+    conn = open_db(cache)
+    try:
+        write_meta(
+            conn,
+            {
+                **expected_meta(TARGET, {}, None),
+                "mode": mode,
+                "resumekey_v": RESUMEKEY_FETCH_VERSION,
+            },
+        )
+        insert_urls(conn, [normalize_key("https://example.com/a")])
+        waygap.set_completed(conn, True)
+    finally:
+        conn.close()
+    with patch("requests.Session") as session:
+        assert ensure_archived_db(TARGET, cache, fetch_mode="resume-key") == cache
+        session.assert_not_called()
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert count_archived(conn) == 1
+        assert read_meta(conn)["mode"] == mode
+
+
+def test_forced_resumekey_preserves_rows_and_discards_page_checkpoints(tmp_path: Path):
+    cache = str(tmp_path / "cache.db")
+    conn = open_db(cache)
+    try:
+        write_meta(
+            conn,
+            {**expected_meta(TARGET, {}, None), "mode": "pagination", "completed": "0"},
+        )
+        insert_urls(conn, [normalize_key("https://example.com/old")])
+        waygap.mark_page_done(conn, 0)
+    finally:
+        conn.close()
+    with patch("requests.Session") as session_cls, patch("waygap._CDX_LIMITER"):
+        session_cls.return_value.get.return_value = _json_response(
+            [["original"], ["https://example.com/new"]]
+        )
+        ensure_archived_db(TARGET, cache, fetch_mode="resume-key")
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert count_archived(conn) == 2
+        assert not waygap.get_done_pages(conn)
+        assert read_meta(conn)["mode"] == "resumekey"
+        assert read_meta(conn)["completed"] == "1"
+
+
+def test_fetch_mode_cli_passes_selection_to_cache_builder(tmp_path: Path):
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("https://example.com/a\n", encoding="utf-8")
+    with (
+        patch(
+            "sys.argv",
+            [
+                "waygap",
+                TARGET,
+                "--input",
+                str(input_file),
+                "--fetch-mode",
+                "resume-key",
+            ],
+        ),
+        patch(
+            "waygap.ensure_archived_db", side_effect=CacheError("offline stop")
+        ) as fetch,
+    ):
+        assert main() == 1
+    assert fetch.call_args.kwargs["fetch_mode"] == "resume-key"
+
+
+def test_invalid_fetch_mode_does_not_remove_cache(tmp_path: Path):
+    cache = tmp_path / "cache.db"
+    cache.write_bytes(b"existing cache")
+    with pytest.raises(ValueError, match="fetch_mode"):
+        ensure_archived_db(TARGET, str(cache), refresh=True, fetch_mode="unknown")
+    assert cache.read_bytes() == b"existing cache"
+
+
 class TestCDXPaginationDB(unittest.TestCase):
     @patch("requests.Session")
     def test_pagination_build_and_reuse(self, mock_session_cls):

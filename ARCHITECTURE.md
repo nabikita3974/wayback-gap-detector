@@ -6,7 +6,7 @@ A CLI tool that compares a local URL list against Wayback Machine CDX API respon
 It is distributed as a Python package that installs the `waygap` command.
 Matching uses [surt](https://github.com/internetarchive/surt) keys, applied with identical settings to both the CDX `original` rows and the local URLs, and compares keys directly.
 Only the `original` column is fetched from CDX (`fl=original`).
-The cache is a single SQLite `.db` file. Fetching primarily uses pagination in parallel, falling back to sequential resumeKey fetches only when pagination is unavailable.
+The cache is a single SQLite `.db` file. Fetching uses pagination in parallel by default, falling back to sequential resumeKey fetches when pagination is unavailable. `--fetch-mode resume-key` selects sequential fetching without the page-count probe.
 
 There are two key modes:
 
@@ -26,11 +26,13 @@ flowchart TD
         ENSURE --> META{"meta check"}
         META -- "no --resume-key:\nmatch + complete" --> REUSE["Reuse cache\nno API calls"]
         META -- "no --resume-key:\nmismatch" --> REBUILD["Rebuild DB"]
-        META -- "no --resume-key:\nmatch + incomplete" --> RESUME["Resume from the page before\nthe first missing page"]
+        META -- "no --resume-key:\nmatch + incomplete" --> RESUME["Continue incomplete cache"]
         META -- "--resume-key:\nverified checkpoint matches" --> SEQ
         META -- "--resume-key:\notherwise" --> REJECT["CacheError\ncache not deleted or overwritten"]
-        REBUILD --> NUM{"get_num_pages\nshowNumPages"}
-        RESUME --> NUM
+        REBUILD --> MODE{"fetch mode"}
+        RESUME --> MODE
+        MODE -- "resume-key" --> SEQ
+        MODE -- "auto" --> NUM{"get_num_pages\nshowNumPages"}
         NUM -- "page count available" --> PAR["fetch_page_rows × workers\n_fetch_pages_parallel"]
         NUM -- "HTTP 400 or 0 pages" --> SEQ["fetch_resumekey_rows\nsequential"]
         PAR --> NORM["_rows_to_keys\n_try_normalize_key (surt)"]
@@ -58,6 +60,16 @@ flowchart TD
 | `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Rebuilt automatically when parameters differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request a stopped resumeKey fetch resumes from, which `--resume-key` must match. |
 | `archived` | `(key TEXT PRIMARY KEY) WITHOUT ROWID` | Set of surt keys only (`original` is not stored) |
 | `pages_done` | `(page INTEGER PRIMARY KEY)` | Fetched page numbers, used to resume an interrupted fetch |
+
+## Fetch mode and cache reuse
+
+Fetch mode is not part of cache identity: both protocols store the same URL
+keys. A matching completed cache is reused before choosing a protocol.
+For an incomplete cache, forced resumeKey fetching preserves stored URLs but
+clears pagination checkpoints, which cannot represent sequential progress.
+It starts from the beginning unless a verified `--resume-key` is supplied.
+`--page-size` remains a cache identity parameter; `--workers` is not part of
+cache identity. Neither option is sent by the sequential fetcher.
 
 ## Function reference
 

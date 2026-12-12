@@ -10,7 +10,7 @@ depend on CDX-side urlkey strings.
 
 Cache backend: SQLite (single .db file).
 Fetch strategy: pagination API (page=i) in parallel, with
-resumeKey sequential fetch as fallback.
+resumeKey sequential fetch as a fallback or an explicit choice.
 """
 
 import argparse
@@ -1353,6 +1353,7 @@ def ensure_archived_db(
     page_size: int | None = None,
     workers: int = DEFAULT_WORKERS,
     refresh: bool = False,
+    fetch_mode: str = "auto",
 ) -> str:
     """Build (or reuse/resume) the SQLite archived-URL cache. Returns db path.
 
@@ -1361,6 +1362,9 @@ def ensure_archived_db(
     collapse=original, which only folds repeated captures of identical
     original spellings. The key profile is part of the cache identity.
     """
+    if fetch_mode not in {"auto", "resume-key"}:
+        raise ValueError("fetch_mode must be auto or resume-key")
+
     headers = {"User-Agent": USER_AGENT}
     collapse = CDX_COLLAPSE if not key_opts else CDX_COLLAPSE_STRICT
     logger.info(f"URL key profile: {key_profile(key_opts or {})}")
@@ -1466,6 +1470,10 @@ def ensure_archived_db(
             write_meta(conn, {**expected, "completed": "0"})
             set_completed(conn, False)
 
+        if fetch_mode == "resume-key":
+            # Pagination checkpoints cannot describe sequential fetch progress.
+            forget_pages_from(conn, 0)
+
         # ResumeKey manual-resume path takes precedence when explicitly requested.
         if initial_resume_key is not None:
             logger.info(f"Fetching data from CDX API (resumeKey mode): {target_url}")
@@ -1488,9 +1496,17 @@ def ensure_archived_db(
 
         # Pagination path (primary).
         session = make_session()
-        num_pages = get_num_pages(target_url, page_size, collapse, session, headers)
+        num_pages = (
+            None
+            if fetch_mode == "resume-key"
+            else get_num_pages(target_url, page_size, collapse, session, headers)
+        )
         if num_pages is None or num_pages <= 0:
-            logger.info("Falling back to resumeKey sequential fetch")
+            logger.info(
+                "Using resumeKey sequential fetch"
+                if fetch_mode == "resume-key"
+                else "Falling back to resumeKey sequential fetch"
+            )
             # Record the mode before fetching, so an interrupted run can be
             # told apart from a pagination cache when --resume-key is used.
             # resumekey_v marks a fetch that started from the beginning with
@@ -1797,6 +1813,13 @@ examples:
         "(pagination mode ignores it; default: server default)",
     )
     parser.add_argument(
+        "--fetch-mode",
+        choices=("auto", "resume-key"),
+        default="auto",
+        help="fetch using pagination with fallback (auto) or sequential resumeKey requests",
+    )
+
+    parser.add_argument(
         "--page-size",
         dest="page_size",
         type=int,
@@ -1875,6 +1898,7 @@ examples:
             page_size=args.page_size,
             workers=args.workers,
             refresh=args.refresh,
+            fetch_mode=args.fetch_mode,
         )
 
         conn = sqlite3.connect(db_path, timeout=30.0)

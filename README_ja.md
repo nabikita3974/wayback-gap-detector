@@ -64,11 +64,12 @@ waygap TARGET_URL [OPTIONS]
 | `--cache FILE` | `archived_cdx.db` | CDX取得結果のキャッシュファイル（SQLite） |
 | `--refresh` | — | 既存キャッシュを無視して再構築 |
 | `--no-cache` | — | 一時DBを使用（キャッシュを再利用も保持もしない） |
+| `--fetch-mode MODE` | `auto` | pagination とフォールバック（`auto`）、または逐次取得（`resume-key`）を選択 |
 | `--page-size N` | *(サーバ既定値)* | CDX paginationのページサイズ（web.archive.org の既定は1ブロック/ページ） |
 | `--workers N` | `2` | 並列ページ取得のワーカー数（リクエストは全ワーカー合計で2.5秒に1回までに制限） |
 | `--batch-size N` | `500` | DB照合時のURL照会バッチサイズ |
 | `--output-archived [FILE]` | `archived.txt` | アーカイブ済みURL（照合された手元入力行）もファイルに書き出す |
-| `--resume-key KEY` | *(なし)* | 中断した `resumeKey` フォールバック取得を再開（paginationモードは自動再開） |
+| `--resume-key KEY` | *(なし)* | 中断した `resumeKey` 取得を再開（paginationモードは自動再開） |
 | `--limit N` | *(サーバ 既定値)* | `resumeKey` 逐次取得専用の1リクエストあたりチャンク量（paginationモードでは無視される） |
 | `--version` | — | プログラムのバージョンを表示して終了 |
 | `-v`, `--verbose` | — | DEBUGレベルのログを有効化 |
@@ -98,11 +99,26 @@ waygap "https://example.com/blog/*" \
 
 予期しないエラーの調査には `-v` を追加するとトレースバックも表示されます。
 
+### 取得方式を選ぶ
+
+既定の `--fetch-mode auto` は pagination を使い、利用できない場合は
+resumeKey による逐次取得に切り替わります。pagination を確認せずに逐次取得を選ぶには:
+
+```bash
+waygap "https://example.com/blog/*" --fetch-mode resume-key
+```
+
+設定が一致する完了済みキャッシュは、どちらの方式でも再利用します。
+再取得するには `--refresh` を使ってください。未完了の pagination キャッシュを
+`resume-key` に切り替えると、保存済み URL を保持し、先頭から逐次取得します。
+`--workers` と `--page-size` は pagination のリクエストにだけ適用されます。
+`--limit` は逐次取得のチャンクサイズを指定します。
+
 ### 中断した取得の再開
 
 paginationモード（既定）は自動で再開します: 完了済みページはキャッシュDBに記録されるため、同じコマンドを再実行すれば続きから取得します。手動での削除は不要です。キャッシュを意図的に一から作り直したい場合のみ `--refresh` を使います。
 
-`--resume-key` が必要になるのは `resumeKey` フォールバック経路（サーバがpagination非対応の場合）のみです。フォールバック実行が途中で停止したら、ツールがログに出力する `--resume-key` オプションを同じコマンドで指定してください。
+`--resume-key` が必要になるのは `resumeKey` 経路（`--fetch-mode resume-key` を指定した場合、またはサーバがpagination非対応の場合）のみです。逐次取得が途中で停止したら、ツールがログに出力する `--resume-key` オプションを同じコマンドで指定してください。
 
 ---
 
