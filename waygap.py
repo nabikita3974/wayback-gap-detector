@@ -167,12 +167,14 @@ class ResumeKeyInterrupted(KeyboardInterrupt):
     """Ctrl+C in a sequential fetch.
 
     resume_key is the last key known to be saved in the cache to resume from,
-    or None.
+    or None. saving_key is True when Ctrl+C came while a newer key was being
+    saved, so the cache may already hold that key.
     """
 
-    def __init__(self, resume_key: str | None) -> None:
+    def __init__(self, resume_key: str | None, *, saving_key: bool = False) -> None:
         super().__init__()
         self.resume_key = resume_key
+        self.saving_key = saving_key
 
 
 class InputFileError(WaybackGapDetectorError):
@@ -1274,9 +1276,11 @@ def _store_resumekey_rows(
     CDXAPIError, or a CacheError for an SQLite error, carrying the last key
     known to be saved for the CLI's resume hint. The key is tracked instead
     of read back from the cache, so a second Ctrl+C or an unreadable cache
-    cannot lose it; a stop just after a save may carry the key before it.
+    cannot lose it. A Ctrl+C during a key save carries the key before it,
+    marked as saving_key, because the cache may hold either key.
     """
     inserted = 0
+    saving_key = False
     # Cleared only after a successful commit, so the flush on exit retries
     # rows whose save failed or was interrupted.
     batch: list[str] = []
@@ -1291,10 +1295,12 @@ def _store_resumekey_rows(
                 batch.clear()
 
         def end_response(next_key: str) -> None:
-            nonlocal saved_key
+            nonlocal saved_key, saving_key
             flush()
+            saving_key = True
             write_meta(conn, {"resume_key": next_key})
             saved_key = next_key
+            saving_key = False
 
         progress.on_response_end = end_response
         try:
@@ -1311,7 +1317,7 @@ def _store_resumekey_rows(
             finally:
                 flush()
         except KeyboardInterrupt as error:
-            raise ResumeKeyInterrupted(saved_key) from error
+            raise ResumeKeyInterrupted(saved_key, saving_key=saving_key) from error
         except CDXAPIError as error:
             error.resume_key = saved_key
             error.in_resumekey_fetch = True
@@ -1896,6 +1902,19 @@ examples:
                 "Interrupted. Re-run the same command to start from the beginning. "
                 "Omit --no-cache on future runs to retain progress."
             )
+        elif (
+            isinstance(error, ResumeKeyInterrupted)
+            and not error.resume_key
+            and error.saving_key
+        ):
+            # The cache may or may not hold the first key, so the hint says
+            # neither "resume" nor "start from the beginning".
+            next_step = (
+                "Remove --refresh and re-run the command"
+                if args.refresh
+                else "Re-run the same command"
+            )
+            logger.error(f"Interrupted while saving progress. {next_step}.")
         elif isinstance(error, ResumeKeyInterrupted) and not error.resume_key:
             logger.error(
                 "Interrupted. Re-run the same command to start from the beginning."

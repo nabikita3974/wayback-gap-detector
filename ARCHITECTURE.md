@@ -131,10 +131,11 @@ After the last row of each response and before the next request,
 save the response's next key as `resume_key`. The saved key never runs ahead
 of the stored rows, so any stop, even a forced exit, leaves a key to resume
 from, and running the same command again continues from it without
-`showNumPages`. A stopped run writes no key; `main` picks the hint (resume or
-start over) from the last key `_store_resumekey_rows` saved, carried on the
-exception instead of read back from the cache. Resuming retries the response
-after the saved key; cached keys deduplicate the rows fetched again.
+`showNumPages`. A stopped run writes no key; `main` picks the hint from the
+last key `_store_resumekey_rows` saved and whether a key save was in progress,
+both carried on the exception instead of read back from the cache. Resuming
+retries the response after the saved key; cached keys deduplicate the rows
+fetched again.
 
 ### Sending a resumeKey
 

@@ -4454,8 +4454,10 @@ def test_resumekey_interrupt_does_not_hint_after_checkpoint_write_failure(
     )
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert main() == (130 if failure.endswith("interrupt") else 1)
-    if failure.endswith("interrupt"):
+    if failure == "flush_interrupt":
         expected = "Interrupted. Re-run the same command to start from the beginning."
+    elif failure == "metadata_interrupt":
+        expected = "Interrupted while saving progress. Re-run the same command."
     else:
         problem = "flush failed" if failure == "flush" else "checkpoint write failed"
         expected = (
@@ -4936,6 +4938,64 @@ def test_resumekey_second_interrupt_keeps_boundary_key(
     ]
     _, meta = _cache_state(tmp_path / "cache.db")
     assert meta.get("resume_key") == "KEY1"
+
+
+@pytest.mark.parametrize(
+    "written, refresh", [(True, False), (True, True), (False, True)]
+)
+def test_resumekey_interrupt_while_saving_first_key_gives_neutral_hint(
+    tmp_path, monkeypatch, caplog, written, refresh
+):
+    server = _ResumeKeyCdx(_one_capture_rows(4))
+    key1 = server.key_for(2)
+    cache = tmp_path / "cache.db"
+    sent: list[str | None] = []
+    stopping = True
+    write = waygap.write_meta
+
+    def write_checkpoint(conn, values):
+        if stopping and "resume_key" in values:
+            if written:
+                # The key is committed, and Ctrl+C arrives before it is tracked.
+                write(conn, values)
+            raise KeyboardInterrupt
+        return write(conn, values)
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        sent.append(
+            "showNumPages" if "showNumPages" in params else params.get("resumeKey")
+        )
+        return server.get(url, params)
+
+    monkeypatch.setattr(waygap, "write_meta", write_checkpoint)
+    options = ["--refresh"] if refresh else []
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, get, *options) == 130
+    assert _error_messages(caplog.records) == [
+        "Interrupted while saving progress. Remove --refresh and re-run the command."
+        if refresh
+        else "Interrupted while saving progress. Re-run the same command."
+    ]
+    _, meta = _cache_state(cache)
+    assert meta.get("resume_key") == (key1 if written else None)
+    if not written:
+        return
+
+    # Re-run as the hint says: without --refresh.
+    stopping = False
+    sent.clear()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 0
+    assert f"Resuming from resumeKey: {key1}" in caplog.messages
+    assert "showNumPages" not in sent
+    urlkey, _, _ = server.rows[2]
+    assert _read_cdx_resume_key(sent[0]) == (urlkey, "20240102235959")
+    assert server.bad_keys == []
+    keys, meta = _cache_state(cache)
+    assert keys == server.keys()
+    assert meta["completed"] == "1"
 
 
 _NON_REQUEST_ERRORS = {
