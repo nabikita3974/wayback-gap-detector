@@ -68,7 +68,7 @@ waygap TARGET_URL [OPTIONS]
 | `--workers N` | `2` | 並列ページ取得のワーカー数（リクエストは全ワーカー合計で2.5秒に1回までに制限） |
 | `--batch-size N` | `500` | DB照合時のURL照会バッチサイズ |
 | `--output-archived [FILE]` | `archived.txt` | アーカイブ済みURL（照合された手元入力行）もファイルに書き出す |
-| `--limit N` | *(サーバ 既定値)* | `resumeKey` フォールバック専用の1リクエストあたり生キャプチャ行数。HTTP 200のみをローカルで絞り込むため、追加リクエストが発生する場合がある（paginationモードでは無視） |
+| `--limit N` | *(サーバ 既定値)* | `resumeKey` 逐次取得専用の1リクエストあたりチャンク量（paginationモードでは無視される） |
 | `--version` | — | プログラムのバージョンを表示して終了 |
 | `-v`, `--verbose` | — | DEBUGレベルのログを有効化 |
 
