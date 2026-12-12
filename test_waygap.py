@@ -5259,6 +5259,7 @@ def test_resumekey_cache_write_failure_hints_kept_key(
         ("2", "KEY1"),
         ("3", "KEY1"),
         ("4", "KEY1"),
+        ("5", "KEY1"),
     ],
 )
 def test_rerun_without_verified_key_starts_from_beginning(
@@ -5636,3 +5637,43 @@ def test_exact_cache_options_still_reach_fetch(tmp_path: Path, option: str):
     ):
         assert waygap.main() == 1
     fetch.assert_called_once()
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.parametrize(
+    ("options", "limit"), [([], 100000), (["--limit", "500"], 500)]
+)
+def test_resumekey_requests_send_limit(tmp_path, resumed, options, limit):
+    cache = tmp_path / "cache.db"
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text("http://a.example/\n", encoding="utf-8")
+    argv = [
+        "waygap.py",
+        TARGET,
+        "--input",
+        str(input_file),
+        "--output",
+        str(tmp_path / "not_archived.txt"),
+        "--cache",
+        str(cache),
+        *options,
+    ]
+    if resumed:
+        _make_resumekey_cache(cache, "KEY1", [])
+    chunks = [
+        [["original"], ["http://a.example/"], [], ["KEY2"]],
+        [["original"], ["http://b.example/"]],
+    ]
+    sent: list[tuple[str | None, int | None]] = []
+
+    def route(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if "showNumPages" in params:
+            return _no_pagination_response()
+        sent.append((params.get("resumeKey"), params.get("limit")))
+        return _resumekey_json_response(chunks[len(sent) - 1])
+
+    with patch("requests.Session") as session, patch("sys.argv", argv):
+        session.return_value.get.side_effect = route
+        assert main() == 0
+    assert sent == [("KEY1" if resumed else None, limit), ("KEY2", limit)]
