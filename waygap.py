@@ -76,24 +76,29 @@ USER_AGENT = f"Wayback-Gap-Detector/{__version__} (https://github.com/nabikita39
 DB_SCHEMA_VERSION = "1"
 # Written to meta["resumekey_v"] when a resumeKey fallback fetch starts from
 # the beginning. Earlier versions could mark an incomplete resumeKey cache
-# as completed (including after an unchecked manual resume), and versions
-# up to 3 dropped the row each resumeKey names at --limit response
-# boundaries, so older completed resumeKey caches are fetched again.
+# as completed (including after an unchecked manual resume), versions up
+# to 3 dropped the row each resumeKey names at --limit response boundaries,
+# and versions up to 4 could miss rows where a long range has few rows to
+# return, so older completed resumeKey caches are fetched again.
 # Not part of expected_meta(): pagination caches are not affected.
-RESUMEKEY_FETCH_VERSION = "4"
+RESUMEKEY_FETCH_VERSION = "5"
 LOOKUP_BATCH_SIZE = 500
 INSERT_CHUNK_SIZE = 10000
 
 CDX_FILTER = "statuscode:200"
-# Lenient (default) mode collapses variants server-side with collapse=urlkey.
-# Strict mode collapses only repeated captures of the same original spelling
-# (collapse=original); the set of distinct original spellings is unaffected.
+# Pagination collapses variants server-side: lenient (default) mode with
+# collapse=urlkey; strict mode collapses only repeated captures of the same
+# original spelling (collapse=original), so the set of distinct original
+# spellings is unaffected. The resumeKey fallback sends neither CDX_FILTER
+# nor collapse.
 CDX_COLLAPSE = "urlkey"
 CDX_COLLAPSE_STRICT = "original"
-# NOTE: timestamp is intentionally NOT fetched (fl=original only).
+# NOTE: timestamp is intentionally NOT fetched: pagination fetches only
+# `original`, and the resumeKey fallback adds only `statuscode`.
 # The `timestamp` column may be added in a future schema version
 # if time-based features are ever needed.
 CDX_FL = "original"
+RESUMEKEY_FL = "original,statuscode"
 # Minimum seconds between the starts of two CDX requests, shared by all
 # threads. The CDX search API has a hard limit of 30 requests per minute;
 # 2.5 s is 24 per minute, 80% of it, as the `wayback` library (v0.5.1,
@@ -315,7 +320,7 @@ def build_key_opts(
     (host_massage=False); --no-ignore-protocol keeps the scheme in the
     key (with_scheme=True); --no-ignore-case preserves path and query case.
     Any non-empty opts activates strict mode
-    (collapse=original instead of urlkey).
+    (pagination uses collapse=original instead of urlkey).
     """
     opts: dict[str, Any] = {}
     if not ignore_www:
@@ -980,6 +985,8 @@ def _cdx_params(
     resume_key: str | None = None,
     limit: int | None = None,
     collapse: str | None = None,
+    status_filter: str | None = CDX_FILTER,
+    fields: str = CDX_FL,
 ) -> dict[str, Any]:
     """CDX request parameters shared by both fetch paths.
 
@@ -989,10 +996,11 @@ def _cdx_params(
     params: dict[str, Any] = {
         "url": target_url,
         "output": "json",
-        "filter": CDX_FILTER,
-        "fl": CDX_FL,
+        "fl": fields,
         "showResumeKey": "true",
     }
+    if status_filter is not None:
+        params["filter"] = status_filter
     if page is not None:
         params["page"] = page
     if page_size is not None:
@@ -1065,7 +1073,6 @@ def fetch_resumekey_rows(
     target_url: str,
     initial_resume_key: str | None,
     limit: int | None,
-    collapse: str | None,
     session: requests.Session,
     headers: dict,
     progress: _ResumeKeyProgress | None = None,
@@ -1080,7 +1087,16 @@ def fetch_resumekey_rows(
     the next request, so the caller can save the rows and the key first.
     """
     api_url = "https://web.archive.org/cdx/search/cdx"
-    params = _cdx_params(target_url, limit=limit, collapse=collapse)
+    # In fallback mode, count unfiltered capture rows toward `limit`. The CDX
+    # server can silently stop scanning after about 1,600 pages even when
+    # status filtering or collapse leaves fewer than `limit` rows to return.
+    # Filtering status and deduplicating URL keys locally preserves results.
+    params = _cdx_params(
+        target_url,
+        limit=limit,
+        status_filter=None,
+        fields=RESUMEKEY_FL,
+    )
     resume_key = initial_resume_key
     seen_request_keys: set[str] = set()
     seen_response_keys: set[str] = set()
@@ -1130,7 +1146,13 @@ def fetch_resumekey_rows(
         data = _strip_header(data)
 
         valid = [r for r in data if isinstance(r, list) and r]
-        yield from valid
+        for row in valid:
+            if len(row) < 2 or not isinstance(row[1], str):
+                raise CDXAPIError(
+                    "CDX API returned a resumeKey row without a statuscode"
+                )
+            if row[1] == "200":
+                yield row
         if not new_key:
             return
         # A chunk may carry a resumeKey but no data rows; keep following it
@@ -1265,8 +1287,8 @@ def _store_resumekey_rows(
     """Insert keys for rows from fetch_resumekey_rows().
 
     `saved_key` is the key already saved in the cache (the key a resumed
-    fetch started from), or None. Returns the number of rows inserted and the
-    last saved key.
+    fetch started from), or None. Returns the number of URLs in the cache,
+    including those stored before this fetch, and the last saved key.
 
     At the end of each response, stores the pending rows and then saves the
     response's next key as resume_key, in separate commits: a stop between
@@ -1279,31 +1301,41 @@ def _store_resumekey_rows(
     cannot lose it. A Ctrl+C during a key save carries the key before it,
     marked as saving_key, because the cache may hold either key.
     """
-    inserted = 0
+    archived_count = 0
     saving_key = False
     # Cleared only after a successful commit, so the flush on exit retries
     # rows whose save failed or was interrupted.
     batch: list[str] = []
-    with logging_redirect_tqdm(), tqdm(desc="Fetching (resumeKey)", unit="rec") as bar:
+    try:
+        # Counted inside the try, so that a stop here still gets the hint
+        # for the saved key.
+        archived_count = count_archived(conn)
+        with (
+            logging_redirect_tqdm(),
+            tqdm(
+                desc="Fetching (resumeKey)", unit="url", initial=archived_count
+            ) as bar,
+        ):
 
-        def flush() -> None:
-            nonlocal inserted
-            if batch:
-                insert_urls(conn, batch)
-                inserted += len(batch)
-                bar.update(len(batch))
-                batch.clear()
+            def flush() -> None:
+                nonlocal archived_count
+                if batch:
+                    changes_before = conn.total_changes
+                    insert_urls(conn, batch)
+                    added = conn.total_changes - changes_before
+                    archived_count += added
+                    bar.update(added)
+                    batch.clear()
 
-        def end_response(next_key: str) -> None:
-            nonlocal saved_key, saving_key
-            flush()
-            saving_key = True
-            write_meta(conn, {"resume_key": next_key})
-            saved_key = next_key
-            saving_key = False
+            def end_response(next_key: str) -> None:
+                nonlocal saved_key, saving_key
+                flush()
+                saving_key = True
+                write_meta(conn, {"resume_key": next_key})
+                saved_key = next_key
+                saving_key = False
 
-        progress.on_response_end = end_response
-        try:
+            progress.on_response_end = end_response
             try:
                 for row in rows:
                     if not isinstance(row, list) or not row:
@@ -1316,16 +1348,16 @@ def _store_resumekey_rows(
                         flush()
             finally:
                 flush()
-        except KeyboardInterrupt as error:
-            raise ResumeKeyInterrupted(saved_key, saving_key=saving_key) from error
-        except CDXAPIError as error:
-            error.resume_key = saved_key
-            error.in_resumekey_fetch = True
-            logger.error(f"Fetched rows stored ({inserted} records).")
-            raise
-        except sqlite3.Error as error:
-            raise _cache_error(cache_file, error, saved_key) from error
-    return inserted, saved_key
+    except KeyboardInterrupt as error:
+        raise ResumeKeyInterrupted(saved_key, saving_key=saving_key) from error
+    except CDXAPIError as error:
+        error.resume_key = saved_key
+        error.in_resumekey_fetch = True
+        logger.error(f"Fetched rows stored ({archived_count} unique URLs).")
+        raise
+    except sqlite3.Error as error:
+        raise _cache_error(cache_file, error, saved_key) from error
+    return archived_count, saved_key
 
 
 def _set_resumekey_completed(
@@ -1350,7 +1382,7 @@ def ensure_archived_db(
     """Build (or reuse/resume) the SQLite archived-URL cache. Returns db path.
 
     Lenient mode (empty key_opts == surt defaults) adds collapse=urlkey to
-    the CDX queries; strict mode (any non-default flags) adds
+    the pagination queries; strict mode (any non-default flags) adds
     collapse=original, which only folds repeated captures of identical
     original spellings. The key profile is part of the cache identity.
     """
@@ -1437,16 +1469,17 @@ def ensure_archived_db(
                 target_url,
                 saved_key,
                 limit,
-                collapse,
                 session,
                 headers,
                 progress,
             )
-            inserted, saved_key = _store_resumekey_rows(
+            archived_count, saved_key = _store_resumekey_rows(
                 conn, cache_file, gen, key_opts, progress, saved_key
             )
             _set_resumekey_completed(conn, cache_file, saved_key)
-            logger.info(f"All chunks fetched successfully ({inserted} records total)")
+            logger.info(
+                f"All chunks fetched successfully ({archived_count} unique URLs)"
+            )
             return cache_file
 
         # Pagination path (primary).
@@ -1470,13 +1503,15 @@ def ensure_archived_db(
             )
             progress = _ResumeKeyProgress()
             gen = fetch_resumekey_rows(
-                target_url, None, limit, collapse, session, headers, progress
+                target_url, None, limit, session, headers, progress
             )
-            inserted, saved_key = _store_resumekey_rows(
+            archived_count, saved_key = _store_resumekey_rows(
                 conn, cache_file, gen, key_opts, progress, None
             )
             _set_resumekey_completed(conn, cache_file, saved_key)
-            logger.info(f"All chunks fetched successfully ({inserted} records total)")
+            logger.info(
+                f"All chunks fetched successfully ({archived_count} unique URLs)"
+            )
             return cache_file
 
         # Page boundaries move when the server's index changes, so stored page

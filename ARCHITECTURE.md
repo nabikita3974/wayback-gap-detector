@@ -5,13 +5,13 @@
 A CLI tool that compares a local URL list against Wayback Machine CDX API responses to find URLs that have not been archived.
 It is distributed as a Python package that installs the `waygap` command.
 Matching uses [surt](https://github.com/internetarchive/surt) keys, applied with identical settings to both the CDX `original` rows and the local URLs, and compares keys directly.
-Only the `original` column is fetched from CDX (`fl=original`).
+Pagination fetches only the `original` column (`fl=original`); the resumeKey fallback also fetches `statuscode`.
 The cache is a single SQLite `.db` file. Fetching primarily uses pagination in parallel, falling back to sequential resumeKey fetches only when pagination is unavailable or to continue a stopped sequential fetch from its saved key.
 
 There are two key modes:
 
-- **lenient (default)**: surt defaults (including `www`/`wwwN` removal, scheme dropping, path lowercasing, and query sorting/lowercasing). CDX queries use `collapse=urlkey`.
-- **strict** (`--no-ignore-www` / `--no-ignore-protocol` / `--no-ignore-case`): applies `host_massage=False` / `with_scheme=True` / `path_lowercase=False, query_lowercase=False`, respectively. CDX queries use `collapse=original` (folds only consecutive duplicates of the same `original` spelling; distinct variants are kept).
+- **lenient (default)**: surt defaults (including `www`/`wwwN` removal, scheme dropping, path lowercasing, and query sorting/lowercasing). Pagination queries use `collapse=urlkey`.
+- **strict** (`--no-ignore-www` / `--no-ignore-protocol` / `--no-ignore-case`): applies `host_massage=False` / `with_scheme=True` / `path_lowercase=False, query_lowercase=False`, respectively. Pagination queries use `collapse=original` (folds only consecutive duplicates of the same `original` spelling; distinct variants are kept).
 
 Page-count queries (`showNumPages`) send the same `pageSize` and `collapse` as page fetches.
 
@@ -144,3 +144,11 @@ The CDX server starts the next response after the row a resumeKey names, so
 `_backdate_resume_key`. Only the request carries the moved key: the saved
 checkpoint and the logged keys keep the server's key, and a resumed fetch
 moves the saved key when it sends it.
+
+### Filtering a resumeKey fetch
+
+`fetch_resumekey_rows` sends neither `filter` nor `collapse`, so that `limit`
+counts every capture: with them, `limit` counts only the rows left after
+filtering, and rows go missing where a long range has few rows to return. It
+keeps the HTTP 200 rows itself, and the same URL comes back once per capture;
+the `archived` primary key keeps one key for each.
