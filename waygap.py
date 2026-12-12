@@ -76,9 +76,10 @@ USER_AGENT = f"Wayback-Gap-Detector/{__version__} (https://github.com/nabikita39
 DB_SCHEMA_VERSION = "1"
 # Written to meta["resumekey_v"] when a resumeKey fallback fetch starts from
 # the beginning. Earlier versions could mark an incomplete resumeKey cache
-# as completed (including after an unchecked manual resume), and versions
-# up to 3 dropped the row each resumeKey names at --limit response
-# boundaries, so older completed resumeKey caches are fetched again.
+# as completed (including after an unchecked manual resume), versions up
+# to 3 dropped the row each resumeKey names at --limit response boundaries,
+# and versions up to 4 could miss rows where a long range has few rows to
+# return, so older completed resumeKey caches are fetched again.
 # Not part of expected_meta(): pagination caches are not affected.
 RESUMEKEY_FETCH_VERSION = "5"
 LOOKUP_BATCH_SIZE = 500
