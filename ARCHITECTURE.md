@@ -6,7 +6,7 @@ A CLI tool that compares a local URL list against Wayback Machine CDX API respon
 It is distributed as a Python package that installs the `waygap` command.
 Matching uses [surt](https://github.com/internetarchive/surt) keys, applied with identical settings to both the CDX `original` rows and the local URLs, and compares keys directly.
 Only the `original` column is fetched from CDX (`fl=original`).
-The cache is a single SQLite `.db` file. Fetching primarily uses pagination in parallel, falling back to sequential resumeKey fetches only when pagination is unavailable.
+The cache is a single SQLite `.db` file. Fetching primarily uses pagination in parallel, falling back to sequential resumeKey fetches only when pagination is unavailable or to continue a stopped sequential fetch from its saved key.
 
 There are two key modes:
 
@@ -24,11 +24,10 @@ flowchart TD
 
     subgraph FETCH["CDX fetch phase"]
         ENSURE --> META{"meta check"}
-        META -- "no --resume-key:\nmatch + complete" --> REUSE["Reuse cache\nno API calls"]
-        META -- "no --resume-key:\nmismatch" --> REBUILD["Rebuild DB"]
-        META -- "no --resume-key:\nmatch + incomplete" --> RESUME["Resume from the page before\nthe first missing page"]
-        META -- "--resume-key:\nverified checkpoint matches" --> SEQ
-        META -- "--resume-key:\notherwise" --> REJECT["CacheError\ncache not deleted or overwritten"]
+        META -- "match + complete" --> REUSE["Reuse cache\nno API calls"]
+        META -- "mismatch" --> REBUILD["Rebuild DB"]
+        META -- "match + incomplete,\nno verified saved key" --> RESUME["Resume from the page before\nthe first missing page"]
+        META -- "match + incomplete +\nverified saved key" --> SEQ
         REBUILD --> NUM{"get_num_pages\nshowNumPages"}
         RESUME --> NUM
         NUM -- "page count available" --> PAR["fetch_page_rows × workers\n_fetch_pages_parallel"]
@@ -55,7 +54,7 @@ flowchart TD
 
 | Table | Definition | Purpose |
 |---|---|---|
-| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Rebuilt automatically when parameters differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request a stopped resumeKey fetch resumes from, which `--resume-key` must match. |
+| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Rebuilt automatically when parameters differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request a stopped resumeKey fetch resumes from when it is run again; it counts as verified only with `mode` = `resumekey` and the current fetch version (`resumekey_v`). |
 | `archived` | `(key TEXT PRIMARY KEY) WITHOUT ROWID` | Set of surt keys only (`original` is not stored) |
 | `pages_done` | `(page INTEGER PRIMARY KEY)` | Fetched page numbers, used to resume an interrupted fetch |
 
@@ -131,14 +130,16 @@ After the last row of each response and before the next request,
 `fetch_resumekey_rows` has `_store_resumekey_rows` store the pending rows and
 save the response's next key as `resume_key`. The saved key never runs ahead
 of the stored rows, so any stop, even a forced exit, leaves a key to resume
-from. A stopped run writes no key; `main` gets the saved key on the
-exception, so the resume hint always matches the cache. Resuming retries the
-response after the saved key; cached keys deduplicate the rows fetched again.
+from, and running the same command again continues from it without
+`showNumPages`. A stopped run writes no key; `main` picks the hint (resume or
+start over) from the last key `_store_resumekey_rows` saved, carried on the
+exception instead of read back from the cache. Resuming retries the response
+after the saved key; cached keys deduplicate the rows fetched again.
 
 ### Sending a resumeKey
 
 The CDX server starts the next response after the row a resumeKey names, so
 `fetch_resumekey_rows` sends each recognized key moved one second earlier by
 `_backdate_resume_key`. Only the request carries the moved key: the saved
-checkpoint and the logged `--resume-key` keep the server's key, and a manual
-resume moves the saved key when it sends it.
+checkpoint and the logged keys keep the server's key, and a resumed fetch
+moves the saved key when it sends it.

@@ -1753,6 +1753,10 @@ def _no_network(url, params=None, headers=None, timeout=None):
     raise AssertionError(f"unexpected request: {params}")
 
 
+def _error_messages(records: list[logging.LogRecord]) -> list[str]:
+    return [r.getMessage() for r in records if r.levelno >= logging.ERROR]
+
+
 def _pack_cdx_resume_key(text: str) -> str:
     """Pack `text` the way the CDX server packed its resumeKeys on 2026-12-06."""
     packed = zlib.compress(text.encode("utf-8"))
@@ -1946,7 +1950,7 @@ class TestResumeKeyCache(unittest.TestCase):
         )
 
         with self.assertRaises(CDXAPIError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
+            ensure_archived_db(TARGET, self.cache)
 
         keys, meta = self._state()
         self.assertEqual(meta.get("completed"), "0")
@@ -1982,7 +1986,7 @@ class TestResumeKeyCache(unittest.TestCase):
             raise AssertionError(f"unexpected params: {params}")
 
         mock_session_cls.return_value.get.side_effect = _route_resume
-        ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
+        ensure_archived_db(TARGET, self.cache)
 
         keys, meta = self._state()
         self.assertEqual(
@@ -2026,10 +2030,14 @@ class TestResumeKeyCache(unittest.TestCase):
         ):
             self.assertEqual(main(), 1)
 
-        messages = [r.getMessage() for r in logs.records]
-        saved = messages.index("Fetched rows stored (1 records).")
-        hint = messages.index("  --resume-key KEY1")
-        self.assertLess(saved, hint)
+        self.assertEqual(
+            _error_messages(logs.records),
+            [
+                "Fetched rows stored (1 records).",
+                "CDX API fetch error: CDX API fetch error (max retries reached): down",
+                "Failed at resumeKey=KEY1. Re-run the same command to resume.",
+            ],
+        )
 
     @patch("waygap.insert_urls", side_effect=sqlite3.OperationalError("disk full"))
     @patch("waygap.time.sleep")
@@ -2065,12 +2073,13 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(_insert.call_count, 2)
         for call in _insert.call_args_list:
             self.assertEqual(call.args[1], [normalize_key("http://a.example/")])
-        messages = [r.getMessage() for r in logs.records]
-        self.assertTrue(
-            any(f"{self.cache}: disk full" in message for message in messages)
+        self.assertEqual(
+            _error_messages(logs.records),
+            [
+                f"Cache database error for {self.cache}: disk full. "
+                "If the cache is corrupt, use --refresh to rebuild it."
+            ],
         )
-        self.assertFalse(any("--resume-key" in m for m in messages), messages)
-        self.assertFalse(any("Fetched rows stored" in m for m in messages), messages)
         keys, meta = self._state()
         self.assertEqual(keys, set())
         self.assertEqual(meta.get("completed"), "0")
@@ -2111,11 +2120,13 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(keys, {normalize_key("http://a.example/")})
         self.assertEqual(meta.get("completed"), "0")
         self.assertNotIn("resume_key", meta)
-        messages = [record.getMessage() for record in logs.records]
-        self.assertTrue(
-            any(f"{self.cache}: checkpoint full" in message for message in messages)
+        self.assertEqual(
+            _error_messages(logs.records),
+            [
+                f"Cache database error for {self.cache}: checkpoint full. "
+                "If the cache is corrupt, use --refresh to rebuild it."
+            ],
         )
-        self.assertFalse(any("--resume-key" in message for message in messages))
 
     @patch("requests.Session")
     def test_pre_checkpoint_completed_cache_is_fetched_again(self, mock_session_cls):
@@ -2235,89 +2246,6 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(keys, {normalize_key("http://a.example/")})
         self.assertEqual(meta.get("completed"), "1")
 
-    @patch("requests.Session")
-    def test_resume_key_without_cache_is_rejected(self, mock_session_cls):
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-        self.assertFalse(os.path.exists(self.cache))
-
-    @patch("requests.Session")
-    def test_resume_key_with_other_settings_is_rejected(self, mock_session_cls):
-        self._make_cache(target="http://other.example/*", urls=["http://o.example/"])
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-        keys, meta = self._state()
-        self.assertEqual(keys, {normalize_key("http://o.example/")})
-        self.assertEqual(meta.get("target_url"), "http://other.example/*")
-
-    @patch("requests.Session")
-    def test_resume_key_on_completed_cache_is_rejected(self, mock_session_cls):
-        self._make_cache(completed="1", urls=["http://a.example/"])
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-        _, meta = self._state()
-        self.assertEqual(meta.get("completed"), "1")
-
-    @patch("requests.Session")
-    def test_resume_key_on_pagination_cache_is_rejected(self, mock_session_cls):
-        self._make_cache(mode="pagination")
-        mock_session_cls.return_value.get.side_effect = _no_network
-
-        with self.assertRaises(CacheError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-
-    @patch("requests.Session")
-    def test_resume_key_without_checkpoint_is_rejected(self, mock_session_cls):
-        for mode in (None, "resumekey"):
-            with self.subTest(mode=mode):
-                if os.path.exists(self.cache):
-                    os.remove(self.cache)
-                self._make_cache(mode=mode, urls=["http://a.example/"])
-                before = self._state()
-                mock_session_cls.return_value.get.side_effect = _no_network
-                with self.assertRaisesRegex(CacheError, "run without --resume-key"):
-                    ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-                self.assertEqual(self._state(), before)
-        mock_session_cls.assert_not_called()
-
-    @patch("requests.Session")
-    def test_resume_key_must_match_saved_checkpoint(self, mock_session_cls):
-        self._make_cache(urls=["http://a.example/"], resume_key="KEY2", marked=True)
-        before = self._state()
-        mock_session_cls.return_value.get.side_effect = _no_network
-        with self.assertRaisesRegex(CacheError, "saved resume key"):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY5")
-        self.assertEqual(self._state(), before)
-        mock_session_cls.assert_not_called()
-
-    @patch("requests.Session")
-    def test_old_fetch_version_checkpoint_is_rejected(self, mock_session_cls):
-        mock_session_cls.return_value.get.side_effect = _no_network
-        for version in ("2", "3"):
-            with self.subTest(resumekey_v=version):
-                if os.path.exists(self.cache):
-                    os.remove(self.cache)
-                self._make_cache(resume_key="KEY1")
-                conn = open_db(self.cache)
-                try:
-                    write_meta(conn, {"resumekey_v": version})
-                finally:
-                    conn.close()
-                before = self._state()
-                with self.assertRaisesRegex(CacheError, "run without --resume-key"):
-                    ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-                self.assertEqual(self._state(), before)
-        mock_session_cls.assert_not_called()
-
     @patch("waygap.time.sleep")
     @patch("requests.Session")
     def test_resumed_failure_advances_checkpoint_after_saving_rows(
@@ -2335,7 +2263,7 @@ class TestResumeKeyCache(unittest.TestCase):
 
         mock_session_cls.return_value.get.side_effect = route
         with self.assertRaises(CDXAPIError):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
+            ensure_archived_db(TARGET, self.cache)
         keys, meta = self._state()
         self.assertEqual(
             keys, {normalize_key(u) for u in ["http://a.example/", "http://b.example/"]}
@@ -2372,33 +2300,6 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(meta.get("resumekey_v"), RESUMEKEY_FETCH_VERSION)
         self.assertNotIn("resume_key", meta)
 
-        mock_session_cls.reset_mock()
-        mock_session_cls.return_value.get.side_effect = _no_network
-        with self.assertRaisesRegex(CacheError, "no verified saved resume key"):
-            ensure_archived_db(TARGET, self.cache, initial_resume_key="KEY1")
-        self.assertEqual(self._state(), (keys, meta))
-        mock_session_cls.assert_not_called()
-
-    @patch("requests.Session")
-    def test_legacy_cache_can_restart_without_resume_key(self, mock_session_cls):
-        self._make_cache(urls=["http://a.example/"])
-        mock_session_cls.return_value.get.side_effect = (
-            lambda url, params=None, **kwargs: (
-                _no_pagination_response()
-                if "showNumPages" in (params or {})
-                else _json_response(
-                    [["original"], ["http://a.example/"], ["http://b.example/"]]
-                )
-            )
-        )
-        ensure_archived_db(TARGET, self.cache)
-        keys, meta = self._state()
-        self.assertEqual(
-            keys, {normalize_key(u) for u in ["http://a.example/", "http://b.example/"]}
-        )
-        self.assertEqual(meta.get("completed"), "1")
-        self.assertEqual(meta.get("resumekey_v"), RESUMEKEY_FETCH_VERSION)
-
     @patch("requests.Session")
     def test_limit_chain_keeps_rows_named_by_resume_keys(self, mock_session_cls):
         server = _ResumeKeyCdx(_one_capture_rows(5))
@@ -2412,7 +2313,7 @@ class TestResumeKeyCache(unittest.TestCase):
         self.assertEqual(meta.get("completed"), "1")
 
     @patch("requests.Session")
-    def test_manual_resume_keeps_row_named_by_saved_key(self, mock_session_cls):
+    def test_resume_keeps_row_named_by_saved_key(self, mock_session_cls):
         server = _ResumeKeyCdx(_one_capture_rows(5))
         saved_key = server.key_for(2)
         self._make_cache(
@@ -2422,7 +2323,7 @@ class TestResumeKeyCache(unittest.TestCase):
         )
         mock_session_cls.return_value.get.side_effect = server.get
 
-        ensure_archived_db(TARGET, self.cache, initial_resume_key=saved_key, limit=2)
+        ensure_archived_db(TARGET, self.cache, limit=2)
 
         keys, meta = self._state()
         self.assertEqual(keys, server.keys())
@@ -2628,17 +2529,6 @@ class TestMainInputValidation(unittest.TestCase):
 
 
 class TestMainResumeKeyOptions(unittest.TestCase):
-    def _run_main(self, *args):
-        with (
-            patch("sys.argv", ["waygap.py", TARGET, *args]),
-            patch("waygap.ensure_archived_db") as mock_ensure,
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            with self.assertRaises(SystemExit) as cm:
-                main()
-        mock_ensure.assert_not_called()
-        return cm.exception.code
-
     @patch("waygap.ensure_archived_db")
     def test_failed_fetch_hint_matches_retained_progress(self, mock_ensure):
         from waygap import ResumeKeyRequestError
@@ -2646,14 +2536,27 @@ class TestMainResumeKeyOptions(unittest.TestCase):
         input_file = Path(self.enterContext(tempfile.TemporaryDirectory())) / "urls.txt"
         input_file.touch()
 
+        no_cache_hint = (
+            "Re-run the same command to start from the beginning. "
+            "Omit --no-cache on future runs to retain progress."
+        )
         cases = [
-            (None, [], False),
-            ("KEY1", [], True),
-            ("KEY1", ["--refresh"], True),
-            (None, ["--no-cache"], False),
-            ("KEY1", ["--no-cache"], False),
+            (None, [], "Re-run the same command to start from the beginning."),
+            (
+                "KEY1",
+                [],
+                "Failed at resumeKey=KEY1. Re-run the same command to resume.",
+            ),
+            (
+                "KEY1",
+                ["--refresh"],
+                "Failed at resumeKey=KEY1. "
+                "Remove --refresh and re-run the command to resume.",
+            ),
+            (None, ["--no-cache"], no_cache_hint),
+            ("KEY1", ["--no-cache"], no_cache_hint),
         ]
-        for key, args, can_resume in cases:
+        for key, args, hint in cases:
             with self.subTest(key=key, args=args):
                 mock_ensure.side_effect = ResumeKeyRequestError("request failed", key)
                 with (
@@ -2664,21 +2567,36 @@ class TestMainResumeKeyOptions(unittest.TestCase):
                     self.assertLogs("waygap", level="INFO") as logs,
                 ):
                     self.assertEqual(main(), 1)
-                text = "\n".join(logs.output)
-                if can_resume:
-                    self.assertIn("--resume-key KEY1", text)
-                    if "--refresh" in args:
-                        self.assertIn("remove --refresh", text.lower())
-                else:
-                    self.assertNotIn("--resume-key", text)
-                    self.assertIn("re-run the same command", text.lower())
-                self.assertNotIn("(initial)", text)
+                self.assertEqual(
+                    _error_messages(logs.records), ["request failed", hint]
+                )
 
-    def test_resume_key_with_no_cache_is_rejected(self):
-        self.assertEqual(self._run_main("--resume-key", "KEY1", "--no-cache"), 2)
+    def test_resume_key_option_is_removed(self):
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", ["waygap.py", TARGET, "--resume-key", "KEY1"]),
+            patch("waygap.ensure_archived_db") as mock_ensure,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn(
+            "waygap: error: unrecognized arguments: --resume-key KEY1",
+            stderr.getvalue(),
+        )
+        mock_ensure.assert_not_called()
 
-    def test_resume_key_with_refresh_is_rejected(self):
-        self.assertEqual(self._run_main("--resume-key", "KEY1", "--refresh"), 2)
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["waygap.py", "--help"]),
+            contextlib.redirect_stdout(stdout),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            main()
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("--refresh", stdout.getvalue())
+        self.assertNotIn("--resume-key", stdout.getvalue())
 
 
 class TestMainWorkersDefault(unittest.TestCase):
@@ -4118,10 +4036,10 @@ class TestVersion(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), f"waygap {__version__}\n")
 
 
-@pytest.mark.parametrize("mode", ["pagination", "fallback", "manual_resume"])
+@pytest.mark.parametrize("mode", ["pagination", "fallback", "resume"])
 def test_cache_completion_records_utc_build_time(tmp_path, mode):
     cache = str(tmp_path / "cache.db")
-    if mode == "manual_resume":
+    if mode == "resume":
         conn = open_db(cache)
         write_meta(
             conn,
@@ -4146,12 +4064,7 @@ def test_cache_completion_records_utc_build_time(tmp_path, mode):
     before = datetime.now(UTC)
     with patch("requests.Session") as session:
         session.return_value.get.side_effect = route
-        ensure_archived_db(
-            TARGET,
-            cache,
-            workers=1,
-            initial_resume_key="KEY1" if mode == "manual_resume" else None,
-        )
+        ensure_archived_db(TARGET, cache, workers=1)
     after = datetime.now(UTC)
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
@@ -4247,10 +4160,10 @@ def test_cache_marked_incomplete_clears_build_time(tmp_path):
         conn.close()
 
 
-@pytest.mark.parametrize("mode", ["pagination", "fallback", "manual_resume"])
+@pytest.mark.parametrize("mode", ["pagination", "fallback", "resume"])
 def test_interrupted_cache_has_no_build_time(tmp_path, mode):
     cache = str(tmp_path / "cache.db")
-    if mode == "manual_resume":
+    if mode == "resume":
         conn = open_db(cache)
         write_meta(
             conn,
@@ -4275,12 +4188,7 @@ def test_interrupted_cache_has_no_build_time(tmp_path, mode):
     with patch("requests.Session") as session:
         session.return_value.get.side_effect = route
         with pytest.raises(KeyboardInterrupt):
-            ensure_archived_db(
-                TARGET,
-                cache,
-                workers=1,
-                initial_resume_key="KEY1" if mode == "manual_resume" else None,
-            )
+            ensure_archived_db(TARGET, cache, workers=1)
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
     assert meta["completed"] == "0"
@@ -4381,13 +4289,13 @@ def test_cache_connection_failure_is_contextual(tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["request", "normalize", "insert"])
-@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("resumed", [False, True])
 def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
-    tmp_path, monkeypatch, stage, manual
+    tmp_path, monkeypatch, stage, resumed
 ):
     cache = str(tmp_path / "cache.db")
     urls = [f"https://example.com/{letter}" for letter in "abcd"]
-    if manual:
+    if resumed:
         conn = open_db(cache)
         write_meta(
             conn,
@@ -4443,7 +4351,7 @@ def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
     monkeypatch.setattr(waygap, "insert_urls", store)
     monkeypatch.setattr(waygap, "INSERT_CHUNK_SIZE", 1 if stage == "insert" else 100)
     with pytest.raises(KeyboardInterrupt):
-        ensure_archived_db(TARGET, cache, initial_resume_key="KEY1" if manual else None)
+        ensure_archived_db(TARGET, cache)
     checkpoint = "KEY2" if stage == "request" else "KEY1"
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
@@ -4451,7 +4359,7 @@ def test_resumekey_interrupt_saves_safe_request_and_replays_partial_chunk(
         assert meta["completed"] == "0"
         assert "built_at" not in meta
     requests_seen.clear()
-    ensure_archived_db(TARGET, cache, initial_resume_key=checkpoint)
+    ensure_archived_db(TARGET, cache)
     assert requests_seen[0] == checkpoint
     with sqlite3.connect(cache) as conn:
         assert count_archived(conn) == 4
@@ -4480,14 +4388,16 @@ def test_cli_resumekey_interrupt_hint_matches_saved_checkpoint(
     monkeypatch.setattr("sys.argv", args)
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert main() == 130
-    text = caplog.text.lower()
-    if option in ("normal", "refresh"):
-        assert "--resume-key key1" in text
-        if option == "refresh":
-            assert "remove --refresh" in text
-    else:
-        assert "--resume-key" not in text
-        assert "start from the beginning" in text
+    assert _error_messages(caplog.records) == [
+        {
+            "normal": "Interrupted. Re-run the same command to resume.",
+            "refresh": "Interrupted. Remove --refresh and re-run the command to resume.",
+            "no_cache": "Interrupted. Re-run the same command to start from the "
+            "beginning. Omit --no-cache on future runs to retain progress.",
+            "first_request": "Interrupted. Re-run the same command to start from "
+            "the beginning.",
+        }[option]
+    ]
     if option != "no_cache":
         with sqlite3.connect(cache) as conn:
             assert read_meta(conn).get("resume_key") == (
@@ -4544,10 +4454,15 @@ def test_resumekey_interrupt_does_not_hint_after_checkpoint_write_failure(
     )
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert main() == (130 if failure.endswith("interrupt") else 1)
-    assert "  --resume-key" not in caplog.text
-    assert "To resume" not in caplog.text
     if failure.endswith("interrupt"):
-        assert "start from the beginning" in caplog.text
+        expected = "Interrupted. Re-run the same command to start from the beginning."
+    else:
+        problem = "flush failed" if failure == "flush" else "checkpoint write failed"
+        expected = (
+            f"Cache database error for {cache}: {problem}. "
+            "If the cache is corrupt, use --refresh to rebuild it."
+        )
+    assert _error_messages(caplog.records) == [expected]
     with sqlite3.connect(cache) as conn:
         assert "resume_key" not in read_meta(conn)
         assert read_meta(conn)["completed"] == "0"
@@ -4649,7 +4564,7 @@ def test_cli_case_matching_cache_profile_and_fetch_collapse(
 
 
 @pytest.mark.parametrize("matching_profile", [False, True])
-def test_case_sensitive_manual_resume_requires_matching_profile(
+def test_case_sensitive_resume_requires_matching_profile(
     tmp_path, monkeypatch, matching_profile
 ):
     cache = str(tmp_path / "cache.db")
@@ -4670,21 +4585,26 @@ def test_case_sensitive_manual_resume_requires_matching_profile(
 
     def request(_session, _url, params, _headers, **_kwargs):
         requests_seen.append(dict(params))
+        if "showNumPages" in params:
+            return _json_response(0)
         return _json_response([["https://example.com/Page"]])
 
     monkeypatch.setattr(waygap, "_get_with_retries", request)
-    if not matching_profile:
-        with pytest.raises(CacheError):
-            ensure_archived_db(TARGET, cache, key_opts=opts, initial_resume_key="KEY1")
-        assert requests_seen == []
-    else:
-        ensure_archived_db(TARGET, cache, key_opts=opts, initial_resume_key="KEY1")
+    ensure_archived_db(TARGET, cache, key_opts=opts)
+    if matching_profile:
         assert requests_seen[0]["resumeKey"] == "KEY1"
         assert requests_seen[0]["collapse"] == "original"
-        with contextlib.closing(sqlite3.connect(cache)) as conn:
-            assert conn.execute("SELECT key FROM archived").fetchall() == [
-                ("com,example)/Page",)
-            ]
+    else:
+        # Another key profile rebuilds the cache and fetches from the beginning.
+        assert "showNumPages" in requests_seen[0]
+        assert "resumeKey" not in requests_seen[1]
+        assert requests_seen[1]["collapse"] == "original"
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert conn.execute("SELECT key FROM archived").fetchall() == [
+            ("com,example)/Page",)
+        ]
+        assert read_meta(conn)["key_profile"] == key_profile(opts)
+        assert read_meta(conn)["completed"] == "1"
 
 
 @pytest.mark.parametrize("mode", ["resumekey", "pagination", "matching"])
@@ -4812,8 +4732,19 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
         assert main() == (130 if stop == "interrupt" else 1)
 
     assert sent
-    assert "Unexpected error" not in caplog.text
-    assert f"  --resume-key {server_key}" in [r.getMessage() for r in caplog.records]
+    if stop == "interrupt":
+        expected = ["Interrupted. Re-run the same command to resume."]
+    else:
+        problem = {
+            "failure": "CDX API fetch error (max retries reached): down",
+            "truncated_json": "Invalid JSON response (max retries reached)",
+        }[stop]
+        expected = [
+            "Fetched rows stored (2 records).",
+            f"CDX API fetch error: {problem}",
+            f"Failed at resumeKey={server_key}. Re-run the same command to resume.",
+        ]
+    assert _error_messages(caplog.records) == expected
     with sqlite3.connect(cache) as conn:
         meta = read_meta(conn)
     assert meta.get("resume_key") == server_key
@@ -4895,42 +4826,65 @@ class _Killed(BaseException):
     """Ends a run without its error handling, as a killed process would."""
 
 
-def test_resumekey_kill_keeps_boundary_key_and_resumes(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("stop", ["request_failure", "interrupt", "kill", "refresh"])
+def test_resumekey_rerun_resumes_from_saved_key(tmp_path, monkeypatch, caplog, stop):
     server = _ResumeKeyCdx(_one_capture_rows(4))
     key1 = server.key_for(2)
     cache = tmp_path / "cache.db"
     killed = tmp_path / "killed.db"
     states = []
+    failing = True
+    sent: list[str | None] = []
 
     def get(url, params=None, headers=None, timeout=None):
         params = params or {}
-        if params.get("resumeKey") is not None and not states:
-            # The second request: read the cache from another connection and
-            # keep the file as it is, then stop.
-            states.append(_cache_state(cache))
-            shutil.copyfile(cache, killed)
-            raise _Killed
+        sent.append(
+            "showNumPages" if "showNumPages" in params else params.get("resumeKey")
+        )
+        if failing and params.get("resumeKey") is not None:
+            # The second request: read the cache from another connection, then stop.
+            if not states:
+                states.append(_cache_state(cache))
+            if stop == "kill":
+                # Keep the file as it is, before any cleanup of the run.
+                shutil.copyfile(cache, killed)
+                raise _Killed
+            if stop == "interrupt":
+                raise KeyboardInterrupt
+            raise requests.exceptions.ConnectionError("down")
         return server.get(url, params)
 
-    with pytest.raises(_Killed):
-        _run_resumekey_cli(tmp_path, monkeypatch, get)
+    monkeypatch.setattr("waygap.time.sleep", MagicMock())
+    if stop == "kill":
+        with pytest.raises(_Killed):
+            _run_resumekey_cli(tmp_path, monkeypatch, get)
+    else:
+        code = _run_resumekey_cli(tmp_path, monkeypatch, get)
+        assert code == (130 if stop == "interrupt" else 1)
     keys, meta = states[0]
     assert meta.get("resume_key") == key1
     assert keys == {normalize_key(u) for u in _P[:2]}
 
-    server.sent_keys.clear()
+    failing = False
+    sent.clear()
+    caplog.clear()
+    rerun_cache = killed if stop == "kill" else cache
+    options = ["--refresh"] if stop == "refresh" else []
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert (
-            _run_resumekey_cli(
-                tmp_path, monkeypatch, server.get, "--resume-key", key1, cache=killed
-            )
+            _run_resumekey_cli(tmp_path, monkeypatch, get, *options, cache=rerun_cache)
             == 0
         )
-    assert f"Resuming from resumeKey: {key1}" in caplog.messages
-    urlkey, _, _ = server.rows[2]
-    assert _read_cdx_resume_key(server.sent_keys[0]) == (urlkey, "20240102235959")
+    if stop == "refresh":
+        assert sent[:2] == ["showNumPages", None]
+        assert not any("Resuming from resumeKey" in m for m in caplog.messages)
+    else:
+        assert f"Resuming from resumeKey: {key1}" in caplog.messages
+        assert "showNumPages" not in sent
+        urlkey, _, _ = server.rows[2]
+        assert _read_cdx_resume_key(sent[0]) == (urlkey, "20240102235959")
     assert server.bad_keys == []
-    keys, meta = _cache_state(killed)
+    keys, meta = _cache_state(rerun_cache)
     assert keys == server.keys()
     assert meta["completed"] == "1"
 
@@ -4977,8 +4931,9 @@ def test_resumekey_second_interrupt_keeps_boundary_key(
             _run_resumekey_cli(tmp_path, monkeypatch, _resumekey_route(responses))
             == 130
         )
-    assert "  --resume-key KEY1" in caplog.messages
-    assert "start from the beginning" not in caplog.text
+    assert _error_messages(caplog.records) == [
+        "Interrupted. Re-run the same command to resume."
+    ]
     _, meta = _cache_state(tmp_path / "cache.db")
     assert meta.get("resume_key") == "KEY1"
 
@@ -4992,8 +4947,25 @@ _NON_REQUEST_ERRORS = {
         "KEY1": lambda: _truncated_json_response(),
     },
     "first_dict": {None: {"error": "unexpected"}},
-    # Resumed with --resume-key KEY1, and the server returns KEY1 again.
-    "manual_repeated_key": {"KEY1": _P34_THEN_KEY1},
+    # Resumed from the saved KEY1, and the server returns KEY1 again.
+    "resumed_repeated_key": {"KEY1": _P34_THEN_KEY1},
+}
+
+_NON_REQUEST_ERROR_MESSAGES = {
+    "repeated_key": (
+        2,
+        "Previously seen resumeKey returned again: KEY1. The fetch was aborted.",
+    ),
+    "dict": (2, "CDX API returned unexpected type: dict"),
+    "truncated_json": (
+        2,
+        "CDX API fetch error: Invalid JSON response (max retries reached)",
+    ),
+    "first_dict": (0, "CDX API returned unexpected type: dict"),
+    "resumed_repeated_key": (
+        2,
+        "resumeKey cycle detected (request side): KEY1. The fetch was aborted.",
+    ),
 }
 
 
@@ -5007,7 +4979,7 @@ _NON_REQUEST_ERRORS = {
         ("truncated_json", False),
         ("truncated_json", True),
         ("first_dict", False),
-        ("manual_repeated_key", False),
+        ("resumed_repeated_key", False),
     ],
 )
 def test_resumekey_non_request_error_hints_kept_key(
@@ -5015,32 +4987,48 @@ def test_resumekey_non_request_error_hints_kept_key(
 ):
     cache = tmp_path / "cache.db"
     options = ["--no-cache"] if no_cache else []
-    if case == "manual_repeated_key":
+    if case == "resumed_repeated_key":
         _make_resumekey_cache(cache, "KEY1", _P[:2])
-        options = ["--resume-key", "KEY1"]
     monkeypatch.setattr("waygap.time.sleep", MagicMock())
 
     route = _resumekey_route(_NON_REQUEST_ERRORS[case])
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert _run_resumekey_cli(tmp_path, monkeypatch, route, *options) == 1
 
-    assert "retry later with --refresh" not in caplog.text
-    assert "Unexpected error" not in caplog.text
-    if no_cache or case == "first_dict":
-        assert "--resume-key" not in caplog.text
-        assert "Re-run the same command to start from the beginning." in caplog.text
+    stored, message = _NON_REQUEST_ERROR_MESSAGES[case]
+    if no_cache:
+        hint = (
+            "Re-run the same command to start from the beginning. "
+            "Omit --no-cache on future runs to retain progress."
+        )
+    elif case == "first_dict":
+        hint = "Re-run the same command to start from the beginning."
     else:
-        assert "  --resume-key KEY1" in caplog.messages
+        hint = "Failed at resumeKey=KEY1. Re-run the same command to resume."
         _, meta = _cache_state(cache)
         assert meta.get("resume_key") == "KEY1"
+    assert _error_messages(caplog.records) == [
+        f"Fetched rows stored ({stored} records).",
+        message,
+        hint,
+    ]
 
 
-@pytest.mark.parametrize("no_cache", [False, True])
+@pytest.mark.parametrize("option", ["normal", "refresh", "no_cache"])
 @pytest.mark.parametrize("failure", ["rows", "completed"])
 def test_resumekey_cache_write_failure_hints_kept_key(
-    tmp_path, monkeypatch, caplog, failure, no_cache
+    tmp_path, monkeypatch, caplog, failure, option
 ):
     cache = tmp_path / "cache.db"
+    temp_dbs = []
+    mkstemp = tempfile.mkstemp
+
+    def record_temp_db(**kwargs):
+        fd, path = mkstemp(**kwargs)
+        temp_dbs.append(path)
+        return fd, path
+
+    monkeypatch.setattr(waygap.tempfile, "mkstemp", record_temp_db)
     if failure == "rows":
         insert = waygap.insert_urls
 
@@ -5061,35 +5049,82 @@ def test_resumekey_cache_write_failure_hints_kept_key(
         monkeypatch.setattr(waygap, "set_completed", set_completed)
 
     route = _resumekey_route({None: _P12_THEN_KEY1, "KEY1": _P34_LAST})
-    options = ["--no-cache"] if no_cache else []
+    options = [] if option == "normal" else ["--" + option.replace("_", "-")]
     with caplog.at_level(logging.INFO, logger="waygap"):
         assert _run_resumekey_cli(tmp_path, monkeypatch, route, *options) == 1
 
-    messages = caplog.messages
-    suffix = ": disk full. If the cache is corrupt, use --refresh to rebuild it."
-    errors = [
-        i
-        for i, m in enumerate(messages)
-        if m.startswith("Cache database error for ") and m.endswith(suffix)
+    used = temp_dbs[0] if option == "no_cache" else cache
+    expected = [
+        f"Cache database error for {used}: disk full. "
+        "If the cache is corrupt, use --refresh to rebuild it."
     ]
-    assert len(errors) == 1
-    if no_cache:
-        assert "--resume-key" not in caplog.text
-    else:
-        assert messages[errors[0]] == f"Cache database error for {cache}{suffix}"
-        assert messages.index("  --resume-key KEY1") > errors[0]
+    if option == "normal":
+        expected.append("Otherwise, re-run the same command to resume.")
+    elif option == "refresh":
+        expected.append("Otherwise, remove --refresh and re-run the command to resume.")
+    assert _error_messages(caplog.records) == expected
+    if option != "no_cache":
         keys, meta = _cache_state(cache)
         assert meta.get("resume_key") == "KEY1"
         stored = _P[:2] if failure == "rows" else _P[:4]
         assert keys == {normalize_key(u) for u in stored}
 
 
-def test_pagination_cache_error_ignores_old_resume_key(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "resumekey_v, resume_key",
+    [(None, None), (RESUMEKEY_FETCH_VERSION, None), ("2", "KEY1"), ("3", "KEY1")],
+)
+def test_rerun_without_verified_key_starts_from_beginning(
+    tmp_path, monkeypatch, resumekey_v, resume_key
+):
     cache = tmp_path / "cache.db"
-    _make_resumekey_cache(cache, "KEY1", _P[:2])
+    conn = open_db(str(cache))
+    try:
+        meta = {
+            **expected_meta(TARGET, {}, None),
+            "completed": "0",
+            "mode": "resumekey",
+        }
+        if resumekey_v is not None:
+            meta["resumekey_v"] = resumekey_v
+        if resume_key is not None:
+            meta["resume_key"] = resume_key
+        write_meta(conn, meta)
+        insert_urls(conn, [normalize_key("http://example.com/old")])
+    finally:
+        conn.close()
+    sent: list[str | None] = []
 
     def get(url, params=None, headers=None, timeout=None):
         params = params or {}
+        if "showNumPages" in params:
+            sent.append("showNumPages")
+            return _no_pagination_response()
+        sent.append(params.get("resumeKey"))
+        return _json_response([["original"], [_P[2]]])
+
+    assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 0
+
+    assert sent == ["showNumPages", None]
+    keys, meta = _cache_state(cache)
+    assert keys == {normalize_key(u) for u in ["http://example.com/old", _P[2]]}
+    assert meta["completed"] == "1"
+    assert meta["resumekey_v"] == RESUMEKEY_FETCH_VERSION
+
+
+def test_pagination_cache_error_ignores_old_resume_key(tmp_path, monkeypatch, caplog):
+    cache = tmp_path / "cache.db"
+    _make_resumekey_cache(cache, "KEY1", _P[:2])
+    conn = open_db(str(cache))
+    try:
+        write_meta(conn, {"mode": "pagination", "num_pages": "1"})
+    finally:
+        conn.close()
+    sent = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        sent.append(dict(params))
         if "showNumPages" in params:
             return _json_response(1)
         return _json_response([["original"], [_P[2]]])
@@ -5102,11 +5137,13 @@ def test_pagination_cache_error_ignores_old_resume_key(tmp_path, monkeypatch, ca
     with _join_new_threads(), caplog.at_level(logging.INFO, logger="waygap"):
         assert _run_resumekey_cli(tmp_path, monkeypatch, get, "--workers", "1") == 1
 
-    assert (
+    assert "showNumPages" in sent[0]
+    assert [p.get("page") for p in sent[1:]] == [0]
+    assert not any("resumeKey" in p for p in sent)
+    assert _error_messages(caplog.records) == [
         f"Cache database error for {cache}: disk full. "
         "If the cache is corrupt, use --refresh to rebuild it."
-    ) in caplog.messages
-    assert "--resume-key" not in caplog.text
+    ]
     _, meta = _cache_state(cache)
     assert meta.get("resume_key") == "KEY1"
     assert meta["mode"] == "pagination"
@@ -5312,7 +5349,6 @@ def test_other_errors_keep_2_retries(
         ["--work", "1"],
         ["--lim", "10"],
         ["--batch-s", "1"],
-        ["--resume-k", "KEY"],
     ],
 )
 def test_long_option_prefixes_stop_before_cache_work(

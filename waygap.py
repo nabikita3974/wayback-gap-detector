@@ -133,8 +133,8 @@ class CDXAPIError(WaybackGapDetectorError):
     """CDX API related errors (network, response parsing, etc.)
 
     in_resumekey_fetch is True for an error that stopped the sequential
-    resumeKey fetch; resume_key is then the key saved in the cache to resume
-    from, or None when there is none.
+    resumeKey fetch; resume_key is then the last key known to be saved in the
+    cache to resume from, or None when there is none.
     """
 
     resume_key: str | None = None
@@ -166,14 +166,13 @@ class _ResumeKeyProgress:
 class ResumeKeyInterrupted(KeyboardInterrupt):
     """Ctrl+C in a sequential fetch.
 
-    resume_key is the key saved in the cache to resume from, or None.
-    saving is True when Ctrl+C came while rows or a key were being saved.
+    resume_key is the last key known to be saved in the cache to resume from,
+    or None.
     """
 
-    def __init__(self, resume_key: str | None, *, saving: bool = False) -> None:
+    def __init__(self, resume_key: str | None) -> None:
         super().__init__()
         self.resume_key = resume_key
-        self.saving = saving
 
 
 class InputFileError(WaybackGapDetectorError):
@@ -183,7 +182,8 @@ class InputFileError(WaybackGapDetectorError):
 
 
 class CacheError(WaybackGapDetectorError):
-    # The key saved in the cache to resume a stopped resumeKey fetch from.
+    # The last key known to be saved in the cache to resume a stopped
+    # resumeKey fetch from.
     resume_key: str | None = None
 
 
@@ -1252,44 +1252,34 @@ def _fetch_pages_parallel(
 # ========================================
 # Main logic
 # ========================================
-def _saved_resume_key(conn: sqlite3.Connection) -> str | None:
-    """The saved key to resume a stopped resumeKey fetch from, for its hint.
-
-    None when the cache has no key, is already complete, or cannot be read
-    (including Ctrl+C while reading).
-    """
-    try:
-        meta = read_meta(conn)
-    except KeyboardInterrupt:
-        return None
-    if meta.get("completed") == "1":
-        return None
-    return meta.get("resume_key") or None
-
-
 def _store_resumekey_rows(
     conn: sqlite3.Connection,
     cache_file: str,
     rows: Iterable[list],
     key_opts: dict[str, Any] | None,
     progress: _ResumeKeyProgress,
-) -> int:
-    """Insert keys for rows from fetch_resumekey_rows(). Returns rows inserted.
+    saved_key: str | None,
+) -> tuple[int, str | None]:
+    """Insert keys for rows from fetch_resumekey_rows().
+
+    `saved_key` is the key already saved in the cache (the key a resumed
+    fetch started from), or None. Returns the number of rows inserted and the
+    last saved key.
 
     At the end of each response, stores the pending rows and then saves the
     response's next key as resume_key, in separate commits: a stop between
     the two leaves the older key, so the saved key never runs ahead of the
     stored rows, even after a forced exit. On any exit the pending rows are
     stored once more. A stop then raises ResumeKeyInterrupted, the
-    CDXAPIError, or a CacheError for an SQLite error, carrying the key read
-    back from the cache for the CLI's resume hint.
+    CDXAPIError, or a CacheError for an SQLite error, carrying the last key
+    known to be saved for the CLI's resume hint. The key is tracked instead
+    of read back from the cache, so a second Ctrl+C or an unreadable cache
+    cannot lose it; a stop just after a save may carry the key before it.
     """
     inserted = 0
     # Cleared only after a successful commit, so the flush on exit retries
     # rows whose save failed or was interrupted.
     batch: list[str] = []
-    saving = False
-    rows_stored = False
     with logging_redirect_tqdm(), tqdm(desc="Fetching (resumeKey)", unit="rec") as bar:
 
         def flush() -> None:
@@ -1301,11 +1291,10 @@ def _store_resumekey_rows(
                 batch.clear()
 
         def end_response(next_key: str) -> None:
-            nonlocal saving
-            saving = True
+            nonlocal saved_key
             flush()
             write_meta(conn, {"resume_key": next_key})
-            saving = False
+            saved_key = next_key
 
         progress.on_response_end = end_response
         try:
@@ -1321,34 +1310,32 @@ def _store_resumekey_rows(
                         flush()
             finally:
                 flush()
-                rows_stored = True
         except KeyboardInterrupt as error:
-            raise ResumeKeyInterrupted(
-                _saved_resume_key(conn), saving=saving or not rows_stored
-            ) from error
+            raise ResumeKeyInterrupted(saved_key) from error
         except CDXAPIError as error:
-            error.resume_key = _saved_resume_key(conn)
+            error.resume_key = saved_key
             error.in_resumekey_fetch = True
             logger.error(f"Fetched rows stored ({inserted} records).")
             raise
         except sqlite3.Error as error:
-            raise _cache_error(cache_file, error, _saved_resume_key(conn)) from error
-    return inserted
+            raise _cache_error(cache_file, error, saved_key) from error
+    return inserted, saved_key
 
 
-def _set_resumekey_completed(conn: sqlite3.Connection, cache_file: str) -> None:
+def _set_resumekey_completed(
+    conn: sqlite3.Connection, cache_file: str, saved_key: str | None
+) -> None:
     try:
         set_completed(conn, True)
     except sqlite3.Error as error:
         # Resuming from the saved key fetches only the last response again.
-        raise _cache_error(cache_file, error, _saved_resume_key(conn)) from error
+        raise _cache_error(cache_file, error, saved_key) from error
 
 
 def ensure_archived_db(
     target_url: str,
     cache_file: str,
     key_opts: dict[str, Any] | None = None,
-    initial_resume_key: str | None = None,
     limit: int | None = None,
     page_size: int | None = None,
     workers: int = DEFAULT_WORKERS,
@@ -1365,17 +1352,9 @@ def ensure_archived_db(
     collapse = CDX_COLLAPSE if not key_opts else CDX_COLLAPSE_STRICT
     logger.info(f"URL key profile: {key_profile(key_opts or {})}")
 
-    if refresh and initial_resume_key is None and os.path.exists(cache_file):
+    if refresh and os.path.exists(cache_file):
         logger.info(f"Removing existing cache (--refresh): {cache_file}")
         os.remove(cache_file)
-
-    # --resume-key only continues an interrupted resumeKey fetch. Check this
-    # before open_db(), which would create an empty cache file.
-    if initial_resume_key is not None and not os.path.exists(cache_file):
-        raise CacheError(
-            f"--resume-key needs the cache of the interrupted fetch, "
-            f"but {cache_file} does not exist"
-        )
 
     expected = expected_meta(target_url, key_opts or {}, page_size)
     conn = open_db(cache_file)
@@ -1384,39 +1363,7 @@ def ensure_archived_db(
         columns_ok = archived_columns(conn) == {"key"}
         params_match = columns_ok and all(meta.get(k) == v for k, v in expected.items())
 
-        if initial_resume_key is not None:
-            # Reject before the stale-cache rebuild below deletes the file.
-            if not params_match:
-                raise CacheError(
-                    f"--resume-key needs a cache built with the same target URL "
-                    f"and options, but {cache_file} was built with other settings"
-                )
-            if is_completed(conn):
-                raise CacheError(
-                    f"{cache_file} is already complete; run without --resume-key "
-                    "to reuse it, or with --refresh to rebuild it"
-                )
-            if meta.get("mode") == "pagination":
-                raise CacheError(
-                    f"{cache_file} was built in pagination mode, which resumes "
-                    "automatically; run without --resume-key"
-                )
-
-            if meta.get("resumekey_v") != RESUMEKEY_FETCH_VERSION or not meta.get(
-                "resume_key"
-            ):
-                raise CacheError(
-                    f"{cache_file} has no verified saved resume key; "
-                    "run without --resume-key to fetch from the beginning"
-                )
-            if initial_resume_key != meta["resume_key"]:
-                raise CacheError(
-                    f"--resume-key does not match the saved resume key in {cache_file}; "
-                    "use the key logged for this cache or run without --resume-key "
-                    "to fetch from the beginning"
-                )
-
-        if initial_resume_key is None and params_match and is_completed(conn):
+        if params_match and is_completed(conn):
             if (
                 meta.get("mode") == "resumekey"
                 and meta.get("resumekey_v") != RESUMEKEY_FETCH_VERSION
@@ -1466,23 +1413,33 @@ def ensure_archived_db(
             write_meta(conn, {**expected, "completed": "0"})
             set_completed(conn, False)
 
-        # ResumeKey manual-resume path takes precedence when explicitly requested.
-        if initial_resume_key is not None:
+        # A stopped resumeKey fetch continues from its saved key without
+        # asking showNumPages: if pagination had become available, its full
+        # fetch would discard the progress. Only a key saved by this fetch
+        # version is trusted; caches it completed have returned above.
+        saved_key = meta.get("resume_key")
+        if (
+            params_match
+            and meta.get("mode") == "resumekey"
+            and meta.get("resumekey_v") == RESUMEKEY_FETCH_VERSION
+            and saved_key
+        ):
             logger.info(f"Fetching data from CDX API (resumeKey mode): {target_url}")
             session = make_session()
             progress = _ResumeKeyProgress()
             gen = fetch_resumekey_rows(
                 target_url,
-                initial_resume_key,
+                saved_key,
                 limit,
                 collapse,
                 session,
                 headers,
                 progress,
             )
-            inserted = _store_resumekey_rows(conn, cache_file, gen, key_opts, progress)
-            _set_resumekey_completed(conn, cache_file)
-            write_meta(conn, {"mode": "resumekey"})
+            inserted, saved_key = _store_resumekey_rows(
+                conn, cache_file, gen, key_opts, progress, saved_key
+            )
+            _set_resumekey_completed(conn, cache_file, saved_key)
             logger.info(f"All chunks fetched successfully ({inserted} records total)")
             return cache_file
 
@@ -1491,11 +1448,11 @@ def ensure_archived_db(
         num_pages = get_num_pages(target_url, page_size, collapse, session, headers)
         if num_pages is None or num_pages <= 0:
             logger.info("Falling back to resumeKey sequential fetch")
-            # Record the mode before fetching, so an interrupted run can be
-            # told apart from a pagination cache when --resume-key is used.
-            # resumekey_v marks a fetch that started from the beginning with
-            # this version; a --resume-key run keeps the cache's marker as is.
-            # A previous checkpoint cannot verify progress in this new fetch.
+            # Record the mode before fetching, so that a re-run after a stop
+            # resumes from the saved key. resumekey_v marks a fetch that
+            # started from the beginning with this version; a resumed run
+            # keeps the cache's marker as is. A previous checkpoint cannot
+            # verify progress in this new fetch.
             conn.execute("DELETE FROM meta WHERE k='resume_key';")
             write_meta(
                 conn,
@@ -1509,8 +1466,10 @@ def ensure_archived_db(
             gen = fetch_resumekey_rows(
                 target_url, None, limit, collapse, session, headers, progress
             )
-            inserted = _store_resumekey_rows(conn, cache_file, gen, key_opts, progress)
-            _set_resumekey_completed(conn, cache_file)
+            inserted, saved_key = _store_resumekey_rows(
+                conn, cache_file, gen, key_opts, progress, None
+            )
+            _set_resumekey_completed(conn, cache_file, saved_key)
             logger.info(f"All chunks fetched successfully ({inserted} records total)")
             return cache_file
 
@@ -1783,13 +1742,6 @@ examples:
     )
 
     parser.add_argument(
-        "--resume-key",
-        dest="resume_key",
-        default=None,
-        help="resumeKey to resume an interrupted fetch (use the key logged when it stopped)",
-    )
-
-    parser.add_argument(
         "--limit",
         dest="limit",
         type=int,
@@ -1833,8 +1785,6 @@ examples:
     )
 
     args = parser.parse_args()
-    if args.resume_key is not None and (args.no_cache or args.refresh):
-        parser.error("--resume-key cannot be combined with --no-cache or --refresh")
 
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=log_level, format="%(levelname)s: %(message)s")
@@ -1871,7 +1821,6 @@ examples:
             args.target_url,
             cache_file,
             key_opts=key_opts,
-            initial_resume_key=args.resume_key,
             limit=args.limit,
             page_size=args.page_size,
             workers=args.workers,
@@ -1914,11 +1863,14 @@ examples:
                     "Omit --no-cache on future runs to retain progress."
                 )
             elif e.resume_key:
-                logger.error(
-                    f"Failed at resumeKey={e.resume_key}. "
-                    "To resume, remove --refresh if present and add:"
+                next_step = (
+                    "Remove --refresh and re-run the command"
+                    if args.refresh
+                    else "Re-run the same command"
                 )
-                logger.error(f"  --resume-key {e.resume_key}")
+                logger.error(
+                    f"Failed at resumeKey={e.resume_key}. {next_step} to resume."
+                )
             else:
                 logger.error("Re-run the same command to start from the beginning.")
         return 1
@@ -1931,9 +1883,12 @@ examples:
     except CacheError as e:
         logger.error(f"{e}")
         if e.resume_key and temp_db is None:
-            next_step = "remove --refresh and add" if args.refresh else "add"
-            logger.error(f"Otherwise, to resume, {next_step}:")
-            logger.error(f"  --resume-key {e.resume_key}")
+            next_step = (
+                "remove --refresh and re-run the command"
+                if args.refresh
+                else "re-run the same command"
+            )
+            logger.error(f"Otherwise, {next_step} to resume.")
         return 1
     except KeyboardInterrupt as error:
         if temp_db is not None:
@@ -1941,20 +1896,10 @@ examples:
                 "Interrupted. Re-run the same command to start from the beginning. "
                 "Omit --no-cache on future runs to retain progress."
             )
-        elif isinstance(error, ResumeKeyInterrupted):
-            if error.resume_key:
-                next_step = "remove --refresh and use" if args.refresh else "use"
-                logger.error(f"Interrupted. To resume, {next_step}:")
-                logger.error(f"  --resume-key {error.resume_key}")
-            elif error.saving:
-                logger.error(
-                    "Interrupted while saving progress. Re-run without --resume-key "
-                    "or --refresh to start from the beginning."
-                )
-            else:
-                logger.error(
-                    "Interrupted. Re-run the same command to start from the beginning."
-                )
+        elif isinstance(error, ResumeKeyInterrupted) and not error.resume_key:
+            logger.error(
+                "Interrupted. Re-run the same command to start from the beginning."
+            )
         elif args.refresh:
             # Re-running with --refresh would delete the retained cache.
             logger.error(
