@@ -1760,6 +1760,41 @@ def _remove_probe_file(path: str, created: os.stat_result) -> None:
         os.remove(path)
 
 
+def _filesystem_allocation_unit(path: Path) -> int:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # The volume may be mounted under a directory rather than a drive root.
+        volume = ctypes.create_unicode_buffer(32768)
+        get_volume = kernel32.GetVolumePathNameW
+        get_volume.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_volume.restype = wintypes.BOOL
+        if not get_volume(str(path), volume, len(volume)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        get_space = kernel32.GetDiskFreeSpaceW
+        get_space.argtypes = [wintypes.LPCWSTR] + [wintypes.LPDWORD] * 4
+        get_space.restype = wintypes.BOOL
+        sectors, bytes_per_sector, free, total = (wintypes.DWORD() for _ in range(4))
+        if not get_space(
+            volume.value,
+            ctypes.byref(sectors),
+            ctypes.byref(bytes_per_sector),
+            ctypes.byref(free),
+            ctypes.byref(total),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        unit = sectors.value * bytes_per_sector.value
+    else:
+        fs = os.statvfs(path)
+        unit = fs.f_frsize or fs.f_bsize
+    if unit <= 0:
+        raise OSError(errno.EIO, "Cannot determine filesystem allocation unit", path)
+    return unit
+
+
 def scan_input_against_db(
     input_file: str,
     db_path: str,
@@ -1876,13 +1911,14 @@ def scan_input_against_db(
             required: dict[int, int] = {}
             for temp, dest in staged:
                 device = os.fstat(dest.fileno()).st_dev
-                required[device] = (
-                    required.get(device, 0) + os.fstat(temp.fileno()).st_size
-                )
-                if (
-                    required[device]
-                    > shutil.disk_usage(Path(dest.name).resolve().parent).free
-                ):
+                parent = Path(dest.name).resolve().parent
+                unit = _filesystem_allocation_unit(parent)
+                size = os.fstat(temp.fileno()).st_size
+                # Round each result separately; unused space in one file's last
+                # allocation unit is not available to the other file.
+                allocated = ((size + unit - 1) // unit) * unit
+                required[device] = required.get(device, 0) + allocated
+                if required[device] > shutil.disk_usage(parent).free:
                     raise OutputFileError(
                         f"Not enough disk space to publish results to {dest.name}"
                     ) from OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), dest.name)

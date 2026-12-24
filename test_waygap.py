@@ -2786,7 +2786,89 @@ def test_failed_copy_keeps_complete_result(tmp_path, monkeypatch, failure):
     assert saved.read_text() == source.read_text()
 
 
-@pytest.mark.parametrize("free", [0, 30])
+@pytest.mark.parametrize("outcome", ["success", "volume_error", "space_error", "zero"])
+def test_windows_filesystem_allocation_unit(monkeypatch, outcome):
+    import ctypes
+    from ctypes import wintypes
+
+    path = Path(r"C:\mount\archive\directory")
+    volume = "C:\\mount\\archive\\"
+    kernel32 = MagicMock()
+
+    def get_volume(name, buffer, length):
+        assert name == str(path)
+        assert length == len(buffer) > len(volume)
+        if outcome == "volume_error":
+            return 0
+        buffer.value = volume
+        return 1
+
+    def get_space(name, sectors, sector_bytes, free, total):
+        assert name == volume
+        if outcome == "space_error":
+            return 0
+        for pointer, value in (
+            (sectors, 8 if outcome != "zero" else 0),
+            (sector_bytes, 512),
+            (free, 64),
+            (total, 128),
+        ):
+            ctypes.cast(pointer, wintypes.LPDWORD).contents.value = value
+        return 1
+
+    kernel32.GetVolumePathNameW.side_effect = get_volume
+    kernel32.GetDiskFreeSpaceW.side_effect = get_space
+    load = MagicMock(return_value=kernel32)
+    last_error = MagicMock(return_value=123)
+    error = OSError("mock Windows API failure")
+    win_error = MagicMock(return_value=error)
+    with monkeypatch.context() as m:
+        m.setattr(waygap.sys, "platform", "win32")
+        m.setattr(ctypes, "WinDLL", load, raising=False)
+        m.setattr(ctypes, "get_last_error", last_error, raising=False)
+        m.setattr(ctypes, "WinError", win_error, raising=False)
+        if outcome == "success":
+            assert waygap._filesystem_allocation_unit(path) == 4096
+        else:
+            with pytest.raises(OSError) as exc:
+                waygap._filesystem_allocation_unit(path)
+            if outcome == "zero":
+                assert exc.value.errno == errno.EIO
+            else:
+                assert exc.value is error
+    load.assert_called_once_with("kernel32", use_last_error=True)
+    kernel32.GetVolumePathNameW.assert_called_once()
+    if outcome == "volume_error":
+        kernel32.GetDiskFreeSpaceW.assert_not_called()
+    else:
+        kernel32.GetDiskFreeSpaceW.assert_called_once()
+    if outcome in {"volume_error", "space_error"}:
+        last_error.assert_called_once_with()
+        win_error.assert_called_once_with(123)
+    else:
+        last_error.assert_not_called()
+        win_error.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fragment,block,unit", [(1024, 4096, 1024), (0, 4096, 4096), (0, 0, None)]
+)
+def test_posix_filesystem_allocation_unit(monkeypatch, tmp_path, fragment, block, unit):
+    path = tmp_path.resolve()
+    statvfs = MagicMock(return_value=MagicMock(f_frsize=fragment, f_bsize=block))
+    with monkeypatch.context() as m:
+        m.setattr(waygap.sys, "platform", "darwin")
+        m.setattr(waygap.os, "statvfs", statvfs, raising=False)
+        if unit is None:
+            with pytest.raises(OSError) as exc:
+                waygap._filesystem_allocation_unit(path)
+            assert exc.value.errno == errno.EIO
+        else:
+            assert waygap._filesystem_allocation_unit(path) == unit
+    statvfs.assert_called_once_with(path)
+
+
+@pytest.mark.parametrize("free", [0, 4096, 8191])
 def test_insufficient_space_preserves_both_outputs(tmp_path, free):
     source = tmp_path / "urls.txt"
     source.write_bytes(b"https://example.com/a\nhttps://example.com/b\n")
@@ -2798,8 +2880,12 @@ def test_insufficient_space_preserves_both_outputs(tmp_path, free):
     missing.write_bytes(b"old")
     archived.write_bytes(b"prior")
 
-    # 30 bytes fits either result individually, but not both on the same drive.
-    with patch("waygap.shutil.disk_usage") as usage:
+    # Each separately allocated file needs a block even though both fit in one
+    # block of logical bytes. Check both before truncating either old result.
+    with (
+        patch("waygap._filesystem_allocation_unit", return_value=4096),
+        patch("waygap.shutil.disk_usage") as usage,
+    ):
         usage.return_value.free = free
         with pytest.raises(
             waygap.OutputFileError, match="Not enough disk space"
@@ -2815,6 +2901,35 @@ def test_insufficient_space_preserves_both_outputs(tmp_path, free):
     assert error.value.__cause__.errno == errno.ENOSPC
     assert missing.read_bytes() == b"old"
     assert archived.read_bytes() == b"prior"
+
+
+@pytest.mark.parametrize("size,free", [(0, 0), (4096, 4096), (4097, 8192)])
+def test_exact_allocation_space_accepts_results(tmp_path, size, free):
+    source = tmp_path / "urls.txt"
+    prefix = "https://example.com/"
+    result = (
+        prefix + "a" * (size - len(prefix) - len(os.linesep)) + os.linesep
+        if size
+        else ""
+    )
+    source.write_bytes(result.encode())
+    cache = str(tmp_path / "cache.db")
+    open_db(cache).close()
+    missing = tmp_path / "missing.txt"
+    archived = tmp_path / "archived.txt"
+    missing.write_bytes(b"old")
+    archived.write_bytes(b"prior")
+
+    with (
+        patch("waygap._filesystem_allocation_unit", return_value=4096),
+        patch("waygap.shutil.disk_usage") as usage,
+    ):
+        usage.return_value.free = free
+        scan_input_against_db(
+            str(source), cache, output_file=str(missing), output_archived=str(archived)
+        )
+    assert missing.read_bytes() == result.encode()
+    assert archived.read_bytes() == b""
 
 
 def test_successful_scan_replaces_existing_results(tmp_path):
