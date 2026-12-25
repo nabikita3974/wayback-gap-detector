@@ -1695,6 +1695,8 @@ def _check_distinct_files(
     output_file: str | None,
     output_archived: str | None,
     cache_file: str | None,
+    *,
+    refresh: bool = False,
 ) -> None:
     files = {
         "--input": input_file,
@@ -1702,6 +1704,17 @@ def _check_distinct_files(
         "--output-archived": output_archived,
         "--cache": cache_file,
     }
+    if cache_file:
+        # SQLite creates and deletes this file even in DELETE journal mode.
+        # Windows trims trailing dots and spaces but preserves 8.3 names.
+        # POSIX follows cache symlinks unless --refresh removes them first.
+        if sys.platform == "win32":
+            cache_path = os.path.abspath(cache_file)
+        elif refresh and os.path.exists(cache_file):
+            cache_path = cache_file
+        else:
+            cache_path = str(Path(cache_file).resolve())
+        files["the --cache rollback journal"] = f"{cache_path}-journal"
     paths = [(flag, Path(path).resolve()) for flag, path in files.items() if path]
     for (left, path), (right, other) in combinations(paths, 2):
         try:
@@ -2135,6 +2148,7 @@ examples:
             args.output_file,
             args.output_archived,
             None if args.no_cache else cache_file,
+            refresh=args.refresh,
         )
 
         for output_file in (args.output_file, args.output_archived):
