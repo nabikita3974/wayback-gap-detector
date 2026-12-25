@@ -876,6 +876,39 @@ class TestFetchCancellation(unittest.TestCase):
         mock_session.get.assert_not_called()
 
 
+@pytest.mark.parametrize("status", [429, 503])
+def test_oversized_numeric_retry_after_fails_at_once(status):
+    session = MagicMock()
+    session.get.return_value = _status_response(status, {"Retry-After": "9" * 4301})
+
+    with (
+        patch("waygap._CDX_LIMITER") as limiter,
+        patch("waygap.time.sleep") as sleep,
+        pytest.raises(CDXAPIError, match="Retry-After"),
+    ):
+        _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    session.get.assert_called_once()
+    limiter.pause.assert_not_called()
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_long_zero_padded_retry_after_preserves_delay(status):
+    session = MagicMock()
+    ok = _json_response([["original"]])
+    session.get.side_effect = [
+        _status_response(status, {"Retry-After": "150".zfill(4301)}),
+        ok,
+    ]
+
+    with patch("waygap._CDX_LIMITER") as limiter, patch("waygap.time.sleep"):
+        response = _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    assert response is ok
+    limiter.pause.assert_called_once_with(150.0)
+
+
 class TestCdxRateLimit429(unittest.TestCase):
     """Tests for pausing every CDX request after HTTP 429."""
 
@@ -1044,18 +1077,20 @@ class TestCdxRateLimit429(unittest.TestCase):
     @patch("waygap.time.sleep")
     @patch("requests.Session")
     def test_invalid_retry_after_is_ignored(self, mock_session_cls, mock_sleep):
-        for value in ("soon", "-5"):
+        for value in ("soon", "-5", "Fri, 31 Dec 99999 23:59:59 GMT"):
             with self.subTest(retry_after=value):
                 mock_session = mock_session_cls.return_value
                 mock_session.get.reset_mock()
+                ok = _json_response([["original"]])
                 mock_session.get.side_effect = [
                     _status_response(429, {"Retry-After": value}),
-                    _json_response([["original"]]),
+                    ok,
                 ]
 
                 with patch("waygap._CDX_LIMITER") as mock_limiter:
-                    _get_with_retries(mock_session, self.URL, {}, {})
+                    response = _get_with_retries(mock_session, self.URL, {}, {})
 
+                self.assertIs(response, ok)
                 self.assertEqual(self._pauses(mock_limiter), [60.0])
         mock_sleep.assert_not_called()
 
@@ -1241,19 +1276,21 @@ class TestCdx5xxRetry(unittest.TestCase):
     def test_5xx_invalid_retry_after_uses_normal_wait(
         self, mock_session_cls, mock_sleep
     ):
-        for value in ("soon", "0"):
+        for value in ("soon", "0", "Fri, 31 Dec 99999 23:59:59 GMT"):
             with self.subTest(retry_after=value):
                 mock_sleep.reset_mock()
                 mock_session = mock_session_cls.return_value
                 mock_session.get.reset_mock()
+                ok = _json_response([["original"]])
                 mock_session.get.side_effect = [
                     _status_response(503, {"Retry-After": value}),
-                    _json_response([["original"]]),
+                    ok,
                 ]
 
                 with patch("waygap._CDX_LIMITER") as mock_limiter:
-                    _get_with_retries(mock_session, self.URL, {}, {})
+                    response = _get_with_retries(mock_session, self.URL, {}, {})
 
+                self.assertIs(response, ok)
                 mock_limiter.pause.assert_not_called()
                 self.assertEqual(self._sleeps(mock_sleep), [10.0])
 

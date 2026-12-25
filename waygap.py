@@ -708,6 +708,15 @@ def _strip_header(data: list) -> list:
     return data
 
 
+def _parse_retry_after(raw: str) -> float:
+    value = raw.strip()
+    if value.isascii() and value.isdigit():
+        # Avoid Python's integer digit limit. Overflow becomes infinity,
+        # which both callers reject against the maximum wait.
+        return float(value)
+    return Retry().parse_retry_after(raw)
+
+
 def _cdx_get(
     session: requests.Session,
     api_url: str,
@@ -740,9 +749,9 @@ def _cdx_get(
             shown = "none"
         else:
             try:
-                retry_after = Retry().parse_retry_after(raw)
+                retry_after = _parse_retry_after(raw)
                 shown = raw
-            except InvalidHeader:
+            except (InvalidHeader, ValueError, OverflowError):
                 shown = f"{raw!r}, ignored as invalid"
         if rate_limited > len(CDX_429_PAUSES):
             pauses = ", ".join(f"{p:g}" for p in CDX_429_PAUSES)
@@ -815,8 +824,8 @@ def _wait_after_5xx(
     retry_after: float | None = None
     if raw is not None:
         try:
-            retry_after = Retry().parse_retry_after(raw) or None
-        except InvalidHeader:
+            retry_after = _parse_retry_after(raw) or None
+        except (InvalidHeader, ValueError, OverflowError):
             pass
     status = response.status_code
     longest = CDX_429_PAUSES[-1]
