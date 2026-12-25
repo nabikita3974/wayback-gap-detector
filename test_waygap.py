@@ -2712,6 +2712,17 @@ class TestResumeKeyCache(unittest.TestCase):
             ["--output-archived", "archived_cdx.db-journal"],
             "--output-archived and the --cache rollback journal",
         ),
+        ("archived_cdx.db-wal", [], "--input and the --cache WAL"),
+        (
+            "urls.txt",
+            ["--output", "archived_cdx.db-wal"],
+            "--output and the --cache WAL",
+        ),
+        (
+            "urls.txt",
+            ["--output-archived", "archived_cdx.db-wal"],
+            "--output-archived and the --cache WAL",
+        ),
         ("urls.txt", ["--output", "archived_cdx.db"], "--output and --cache"),
     ],
     ids=[
@@ -2723,6 +2734,9 @@ class TestResumeKeyCache(unittest.TestCase):
         "journal-input",
         "journal-output",
         "journal-archived",
+        "wal-input",
+        "wal-output",
+        "wal-archived",
         "cache",
     ],
 )

@@ -1705,7 +1705,8 @@ def _check_distinct_files(
         "--cache": cache_file,
     }
     if cache_file:
-        # SQLite creates and deletes this file even in DELETE journal mode.
+        # Even in DELETE mode, SQLite uses the rollback journal and can
+        # delete an existing WAL when opening an empty database.
         # Windows trims trailing dots and spaces but preserves 8.3 names.
         # POSIX follows cache symlinks unless --refresh removes them first.
         if sys.platform == "win32":
@@ -1715,6 +1716,7 @@ def _check_distinct_files(
         else:
             cache_path = str(Path(cache_file).resolve())
         files["the --cache rollback journal"] = f"{cache_path}-journal"
+        files["the --cache WAL"] = f"{cache_path}-wal"
     paths = [(flag, Path(path).resolve()) for flag, path in files.items() if path]
     for (left, path), (right, other) in combinations(paths, 2):
         try:
