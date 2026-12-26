@@ -19,31 +19,23 @@ Page-count queries (`showNumPages`) send the same `pageSize` and `collapse` as p
 
 ```mermaid
 flowchart TD
-    CLI["CLI arguments\nbuild_key_opts"] --> INPUT["Validate UTF-8 input and distinct files"]
-    INPUT --> OUTPUT["Check --output and --output-archived\ncan be written"]
-    OUTPUT --> ENSURE["ensure_archived_db"]
+    CLI["CLI arguments"] --> INPUT["Validate input and file paths\nCheck that output files are writable"]
+    INPUT --> ENSURE["ensure_archived_db"]
 
     subgraph FETCH["CDX fetch phase"]
-        ENSURE --> OPEN{"Cache file after handling --refresh"}
-        OPEN -- "absent or empty" --> INIT["Create cache tables"]
-        INIT --> META{"meta check"}
-        OPEN -- "nonempty" --> TABLES{"All required tables present?"}
-        TABLES -- "no" --> STOP["Stop without changing the DB\nsuggest another --cache"]
-        TABLES -- "yes" --> META
-        META -- "match + complete" --> REUSE["Reuse cache\nno API calls"]
-        META -- "mismatch" --> REFUSE["Stop without changing cache\nrequire --refresh or another --cache"]
-        META -- "empty metadata" --> REBUILD["Build DB"]
-        META -- "match + incomplete,\nno verified saved key" --> CHOOSE
-        META -- "match + incomplete +\nverified saved key" --> SEQ
-        REBUILD --> CHOOSE{"--fetch-mode sequential?"}
+        ENSURE --> META{"Check cache after handling --refresh"}
+        META -- "incompatible schema or settings" --> REFUSE["Stop without changing the cache"]
+        META -- "matching and complete" --> REUSE["Reuse cache\nno API calls"]
+        META -- "new or matching incomplete cache\nwithout a verified key" --> CHOOSE{"--fetch-mode sequential?"}
+        META -- "matching incomplete cache\nwith a verified key" --> SEQ
         CHOOSE -- "yes" --> SEQ
         CHOOSE -- "no" --> NUM{"get_num_pages\nshowNumPages"}
         NUM -- "page count available:\nresume from page checkpoints" --> PAR["fetch_page_rows × workers\n_fetch_pages_parallel"]
         NUM -- "HTTP 400 or 0 pages" --> SEQ["fetch_resumekey_rows\nsequential"]
-        PAR --> NORM["_rows_to_keys\n_try_normalize_key (surt)"]
+        PAR --> NORM["_rows_to_keys\n_row_to_key (surt)"]
         NORM --> INS["insert_urls"]
         INS --> DONE_PAGES["mark_page_done\nset_completed"]
-        SEQ --> STORE["_store_resumekey_rows\n_try_normalize_key + insert_urls"]
+        SEQ --> STORE["_store_resumekey_rows\n_row_to_key + insert_urls"]
         STORE -- "generator ended normally" --> SEQ_DONE["set_completed"]
     end
 
@@ -52,7 +44,9 @@ flowchart TD
     SEQ_DONE --> SCAN
 
     subgraph CHECK["Matching phase (low memory)"]
-        SCAN --> BATCH["batch_lookup_found"]
+        SCAN --> VALID{"Cache still complete and compatible?"}
+        VALID -->|No| ABORT_SCAN["Stop before opening outputs"]
+        VALID -->|Yes| BATCH["batch_lookup_found"]
         BATCH --> W1["not_archived.txt"]
         BATCH --> W2["archived.txt\nonly with --output-archived"]
     end
@@ -102,6 +96,7 @@ must be fetched again because they may be incomplete.
 | `get_num_pages` | Fetches the total page count via `showNumPages` |
 | `fetch_page_rows` | Fetches one page |
 | `fetch_resumekey_rows` | Generator for sequential resumeKey fetching |
+| `_row_to_key` | Validates and normalizes one CDX row for both fetch modes |
 | `_rows_to_keys` | Converts CDX rows into a list of surt keys |
 | `_fetch_pages_parallel` | Fetches the given pages in a thread pool, keeping only a bounded number of pages in flight (see [Stopping a pagination fetch](#stopping-a-pagination-fetch)) |
 
@@ -110,17 +105,26 @@ must be fetched again because they may be incomplete.
 | Function | Description |
 |---|---|
 | `_cache_error` | Builds a `CacheError` with the failed SQLite database's path and recovery guidance |
+| `_check_cache_tables` | Checks that the required cache tables exist |
+| `_CacheValidation` | Evaluates cache identity and completion for both setup and matching |
 | `ensure_archived_db` | Determines reuse/resume/rebuild and builds the DB |
 | `_store_resumekey_rows` | Stores the keys of `fetch_resumekey_rows` rows and the key to resume the fetch from |
 | `check_output_writable` | Checks that an output file can be written |
 | `count_input_lines` | Counts nonblank input lines for the matching progress bar |
 | `_check_distinct_files` | Checks that the input, outputs and cache refer to separate files |
-| `scan_input_against_db` | Streams, keys, batch-queries, and incrementally writes the input |
+| `scan_input_against_db` | Rechecks the cache and matches input URLs in batches against the same read snapshot |
 | `main` | CLI entry point (argument parsing, `build_key_opts`, DB setup, matching, exit code) |
 
 The CLI checks for file conflicts before setting up the cache or fetching CDX data. The scan checks again before opening the outputs so it also protects direct callers and catches paths that changed during the fetch.
 
-Regular file results are staged on disk until matching succeeds. Before truncating any output, the scan checks that each destination filesystem has free space for all its staged results. Each result's size is rounded to the destination filesystem's allocation unit before summing. This is a space estimate, not a reservation against concurrent writes or additional filesystem overhead. If copying fails, the error identifies the retained staging file for that output. FIFOs and other special files are flushed after each batch.
+The CLI rechecks cache identity and completion in the same SQLite read
+transaction used for all matching batches, before opening output files.
+
+For regular files, the CLI stages results on disk until matching succeeds
+so that an interruption during matching leaves existing results intact.
+Before truncating any output, it checks each destination filesystem for enough
+free space, rounding each staged result to a whole allocation unit separately.
+This estimate does not reserve space against concurrent writes.
 
 ### Rate limiting and retries
 
@@ -135,9 +139,6 @@ a 5xx also pauses every CDX request.
 
 ### Stopping a pagination fetch
 
-`fetch_page_rows` propagates page request failures as `PageRequestError` so
-`main` can distinguish them from other CDX errors and explain how to retry.
-
 When a page fails, the consumer closes the generator, or Ctrl+C arrives,
 `_fetch_pages_parallel` cancels the queued pages and sets a shared stop event:
 workers waiting on the rate limiter (including a pause after HTTP 429) or
@@ -149,16 +150,14 @@ generator, which stops the work the same way.
 
 ### Stopping a sequential fetch
 
-After the last row of each response and before the next request,
-`fetch_resumekey_rows` has `_store_resumekey_rows` store the pending rows and
-save the response's next key as `resume_key`. The saved key never runs ahead
-of the stored rows, so any stop, even a forced exit, leaves a key to resume
-from, and running the same command again continues from it without
-`showNumPages`. A stopped run writes no key; `main` picks the hint from the
-last key `_store_resumekey_rows` saved and whether a key save was in progress,
-both carried on the exception instead of read back from the cache. Resuming
-retries the response after the saved key; cached keys deduplicate the rows
-fetched again.
+`_store_resumekey_rows` commits the pending URL keys before saving the
+response's next `resume_key`. This order prevents a resumed fetch from
+skipping unsaved rows. If a stop between the two writes causes rows to be
+fetched again, the cache deduplicates their URL keys.
+
+With a verified saved key, the next run resumes from that key without
+`showNumPages`. If the fetch stops before the first key is saved, the next
+run selects the fetch mode as usual.
 
 ### Sending a resumeKey
 

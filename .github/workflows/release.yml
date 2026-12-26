@@ -27,6 +27,11 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match __version__ $built in waygap.py"
             exit 1
           fi
+      - name: Check the CLI from each release archive
+        run: |
+          for archive in "$PWD"/dist/*.whl "$PWD"/dist/*.tar.gz; do
+            (cd "$RUNNER_TEMP" && uv tool run --isolated --from "$archive" waygap --help)
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: dist

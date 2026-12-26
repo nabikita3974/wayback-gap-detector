@@ -876,6 +876,39 @@ class TestFetchCancellation(unittest.TestCase):
         mock_session.get.assert_not_called()
 
 
+@pytest.mark.parametrize("status", [429, 503])
+def test_oversized_numeric_retry_after_fails_at_once(status):
+    session = MagicMock()
+    session.get.return_value = _status_response(status, {"Retry-After": "9" * 4301})
+
+    with (
+        patch("waygap._CDX_LIMITER") as limiter,
+        patch("waygap.time.sleep") as sleep,
+        pytest.raises(CDXAPIError, match="Retry-After"),
+    ):
+        _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    session.get.assert_called_once()
+    limiter.pause.assert_not_called()
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_long_zero_padded_retry_after_preserves_delay(status):
+    session = MagicMock()
+    ok = _json_response([["original"]])
+    session.get.side_effect = [
+        _status_response(status, {"Retry-After": "150".zfill(4301)}),
+        ok,
+    ]
+
+    with patch("waygap._CDX_LIMITER") as limiter, patch("waygap.time.sleep"):
+        response = _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    assert response is ok
+    limiter.pause.assert_called_once_with(150.0)
+
+
 class TestCdxRateLimit429(unittest.TestCase):
     """Tests for pausing every CDX request after HTTP 429."""
 
@@ -1044,18 +1077,20 @@ class TestCdxRateLimit429(unittest.TestCase):
     @patch("waygap.time.sleep")
     @patch("requests.Session")
     def test_invalid_retry_after_is_ignored(self, mock_session_cls, mock_sleep):
-        for value in ("soon", "-5"):
+        for value in ("soon", "-5", "Fri, 31 Dec 99999 23:59:59 GMT"):
             with self.subTest(retry_after=value):
                 mock_session = mock_session_cls.return_value
                 mock_session.get.reset_mock()
+                ok = _json_response([["original"]])
                 mock_session.get.side_effect = [
                     _status_response(429, {"Retry-After": value}),
-                    _json_response([["original"]]),
+                    ok,
                 ]
 
                 with patch("waygap._CDX_LIMITER") as mock_limiter:
-                    _get_with_retries(mock_session, self.URL, {}, {})
+                    response = _get_with_retries(mock_session, self.URL, {}, {})
 
+                self.assertIs(response, ok)
                 self.assertEqual(self._pauses(mock_limiter), [60.0])
         mock_sleep.assert_not_called()
 
@@ -1241,19 +1276,21 @@ class TestCdx5xxRetry(unittest.TestCase):
     def test_5xx_invalid_retry_after_uses_normal_wait(
         self, mock_session_cls, mock_sleep
     ):
-        for value in ("soon", "0"):
+        for value in ("soon", "0", "Fri, 31 Dec 99999 23:59:59 GMT"):
             with self.subTest(retry_after=value):
                 mock_sleep.reset_mock()
                 mock_session = mock_session_cls.return_value
                 mock_session.get.reset_mock()
+                ok = _json_response([["original"]])
                 mock_session.get.side_effect = [
                     _status_response(503, {"Retry-After": value}),
-                    _json_response([["original"]]),
+                    ok,
                 ]
 
                 with patch("waygap._CDX_LIMITER") as mock_limiter:
-                    _get_with_retries(mock_session, self.URL, {}, {})
+                    response = _get_with_retries(mock_session, self.URL, {}, {})
 
+                self.assertIs(response, ok)
                 mock_limiter.pause.assert_not_called()
                 self.assertEqual(self._sleeps(mock_sleep), [10.0])
 
@@ -2664,6 +2701,28 @@ class TestResumeKeyCache(unittest.TestCase):
             "--output and --output-archived",
         ),
         ("urls.txt", ["--cache", "urls.txt", "--refresh"], "--input and --cache"),
+        ("archived_cdx.db-journal", [], "--input and the --cache rollback journal"),
+        (
+            "urls.txt",
+            ["--output", "archived_cdx.db-journal"],
+            "--output and the --cache rollback journal",
+        ),
+        (
+            "urls.txt",
+            ["--output-archived", "archived_cdx.db-journal"],
+            "--output-archived and the --cache rollback journal",
+        ),
+        ("archived_cdx.db-wal", [], "--input and the --cache WAL"),
+        (
+            "urls.txt",
+            ["--output", "archived_cdx.db-wal"],
+            "--output and the --cache WAL",
+        ),
+        (
+            "urls.txt",
+            ["--output-archived", "archived_cdx.db-wal"],
+            "--output-archived and the --cache WAL",
+        ),
         ("urls.txt", ["--output", "archived_cdx.db"], "--output and --cache"),
     ],
     ids=[
@@ -2672,6 +2731,12 @@ class TestResumeKeyCache(unittest.TestCase):
         "default-archived",
         "outputs",
         "refresh",
+        "journal-input",
+        "journal-output",
+        "journal-archived",
+        "wal-input",
+        "wal-output",
+        "wal-archived",
         "cache",
     ],
 )
@@ -2694,10 +2759,66 @@ def test_overlapping_files_stop_before_fetch(
     assert set(tmp_path.iterdir()) == {tmp_path / source, tmp_path / "cache.db"}
 
 
+def test_windows_short_cache_name_keeps_its_own_journal(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    # Simulate 8.3 expansion even on volumes where short names are disabled.
+    short = Path("ARCHIV~1.DB")
+    expanded = tmp_path / "archived_cdx.db"
+    resolve = Path.resolve
+
+    def expand(path):
+        return expanded if path == short else resolve(path)
+
+    monkeypatch.setattr(waygap.sys, "platform", "win32")
+    monkeypatch.setattr(Path, "resolve", expand)
+    with pytest.raises(
+        InputFileError, match="--input and the --cache rollback journal"
+    ):
+        waygap._check_distinct_files("ARCHIV~1.DB-journal", None, None, str(short))
+    waygap._check_distinct_files("archived_cdx.db-journal", None, None, str(short))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows filename normalization")
+@pytest.mark.parametrize("cache", ["cache.db.", "cache.db "], ids=["dot", "space"])
+def test_windows_cache_journal_trims_trailing_dot_or_space(
+    tmp_path, monkeypatch, cache
+):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(
+        InputFileError, match="--input and the --cache rollback journal"
+    ):
+        waygap._check_distinct_files("cache.db-journal", None, None, cache)
+    waygap._check_distinct_files(f"{cache}-journal", None, None, cache)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX cache symlink resolution")
+@pytest.mark.parametrize(
+    ("refresh", "conflict", "safe"),
+    [
+        (False, "real.db-journal", "cache.db-journal"),
+        (True, "cache.db-journal", "real.db-journal"),
+    ],
+)
+def test_cache_symlink_journal_with_and_without_refresh(
+    tmp_path, monkeypatch, refresh, conflict, safe
+):
+    monkeypatch.chdir(tmp_path)
+    Path("real.db").touch()
+    Path("cache.db").symlink_to("real.db")
+    with pytest.raises(
+        InputFileError, match="--input and the --cache rollback journal"
+    ):
+        waygap._check_distinct_files(conflict, None, None, "cache.db", refresh=refresh)
+    waygap._check_distinct_files(safe, None, None, "cache.db", refresh=refresh)
+
+
 def test_no_cache_ignores_overlapping_cache_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Path("urls.txt").write_bytes(b"https://example.com/a\n")
-    open_db("cache.db").close()
+    with contextlib.closing(open_db("cache.db")) as conn:
+        waygap.write_meta(
+            conn, {**waygap.expected_meta(TARGET, {}, None), "completed": "1"}
+        )
     with (
         patch("sys.argv", ["waygap", TARGET, "--cache", "urls.txt", "--no-cache"]),
         patch("waygap.ensure_archived_db", return_value="cache.db"),
@@ -2786,86 +2907,96 @@ def test_failed_copy_keeps_complete_result(tmp_path, monkeypatch, failure):
     assert saved.read_text() == source.read_text()
 
 
-@pytest.mark.parametrize("outcome", ["success", "volume_error", "space_error", "zero"])
-def test_windows_filesystem_allocation_unit(monkeypatch, outcome):
+@pytest.mark.parametrize(
+    "outcome", ["success", "one_byte_short", "query_error", "zero_unit"]
+)
+def test_windows_output_volume_without_root_access(tmp_path, monkeypatch, outcome):
     import ctypes
-    from ctypes import wintypes
+    import struct
+    import sys
 
-    path = Path(r"C:\mount\archive\directory")
-    volume = "C:\\mount\\archive\\"
+    source = tmp_path / "urls.txt"
+    source.write_text("https://example.com/a\n", encoding="utf-8")
+    cache = str(tmp_path / "cache.db")
+    open_db(cache).close()
+    dest = tmp_path / "result"
+    dest.write_bytes(b"previous result")
+    handle = (1 << (8 * ctypes.sizeof(ctypes.c_void_p) - 2)) + 5
+    denied = PermissionError("volume root is not listable")
+
+    def get_handle(fd):
+        assert os.path.samestat(os.fstat(fd), dest.stat())
+        return handle
+
+    def query(actual_handle, io_status, info, length, info_class):
+        assert actual_handle == handle and info_class == 3  # FileFsSizeInformation
+        data = struct.pack("=qqII", 100, 50, 0 if outcome == "zero_unit" else 8, 512)
+        assert length == len(data)
+        ctypes.memmove(info, data, len(data))
+        ctypes.cast(io_status, ctypes.POINTER(ctypes.c_size_t))[1] = len(data)
+        return -1073741790 if outcome == "query_error" else 0  # STATUS_ACCESS_DENIED
+
+    ntdll = MagicMock()
+    ntdll.NtQueryVolumeInformationFile.side_effect = query
+    ntdll.RtlNtStatusToDosError.return_value = 5
     kernel32 = MagicMock()
 
-    def get_volume(name, buffer, length):
-        assert name == str(path)
-        assert length == len(buffer) > len(volume)
-        if outcome == "volume_error":
-            return 0
-        buffer.value = volume
+    def volume_root(name, buffer, length):
+        buffer.value = "C:\\"
         return 1
 
-    def get_space(name, sectors, sector_bytes, free, total):
-        assert name == volume
-        if outcome == "space_error":
-            return 0
-        for pointer, value in (
-            (sectors, 8 if outcome != "zero" else 0),
-            (sector_bytes, 512),
-            (free, 64),
-            (total, 128),
-        ):
-            ctypes.cast(pointer, wintypes.LPDWORD).contents.value = value
-        return 1
-
-    kernel32.GetVolumePathNameW.side_effect = get_volume
-    kernel32.GetDiskFreeSpaceW.side_effect = get_space
-    load = MagicMock(return_value=kernel32)
-    last_error = MagicMock(return_value=123)
-    error = OSError("mock Windows API failure")
-    win_error = MagicMock(return_value=error)
+    kernel32.GetVolumePathNameW.side_effect = volume_root
+    kernel32.GetDiskFreeSpaceW.return_value = 0
     with monkeypatch.context() as m:
         m.setattr(waygap.sys, "platform", "win32")
-        m.setattr(ctypes, "WinDLL", load, raising=False)
-        m.setattr(ctypes, "get_last_error", last_error, raising=False)
-        m.setattr(ctypes, "WinError", win_error, raising=False)
+        m.setitem(sys.modules, "msvcrt", MagicMock(get_osfhandle=get_handle))
+        m.setattr(
+            ctypes,
+            "WinDLL",
+            lambda name, **kw: {"ntdll": ntdll, "kernel32": kernel32}[name],
+            raising=False,
+        )
+        m.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+        m.setattr(ctypes, "WinError", MagicMock(return_value=denied), raising=False)
+        usage = MagicMock(
+            return_value=MagicMock(free=4095 if outcome == "one_byte_short" else 4096)
+        )
+        m.setattr(waygap.shutil, "disk_usage", usage)
         if outcome == "success":
-            assert waygap._filesystem_allocation_unit(path) == 4096
+            scan_input_against_db(str(source), cache, output_file=str(dest))
+            assert dest.read_text(encoding="utf-8") == source.read_text(
+                encoding="utf-8"
+            )
         else:
-            with pytest.raises(OSError) as exc:
-                waygap._filesystem_allocation_unit(path)
-            if outcome == "zero":
-                assert exc.value.errno == errno.EIO
-            else:
-                assert exc.value is error
-    load.assert_called_once_with("kernel32", use_last_error=True)
-    kernel32.GetVolumePathNameW.assert_called_once()
-    if outcome == "volume_error":
-        kernel32.GetDiskFreeSpaceW.assert_not_called()
-    else:
-        kernel32.GetDiskFreeSpaceW.assert_called_once()
-    if outcome in {"volume_error", "space_error"}:
-        last_error.assert_called_once_with()
-        win_error.assert_called_once_with(123)
-    else:
-        last_error.assert_not_called()
-        win_error.assert_not_called()
+            with pytest.raises(waygap.OutputFileError, match="result") as exc:
+                scan_input_against_db(str(source), cache, output_file=str(dest))
+            assert dest.read_bytes() == b"previous result"
+            if outcome == "query_error":
+                assert exc.value.__cause__ is denied
+            if outcome == "one_byte_short":
+                cause = exc.value.__cause__
+                assert isinstance(cause, OSError) and cause.errno == errno.ENOSPC
+        if outcome in {"success", "one_byte_short"}:
+            usage.assert_called_once_with(tmp_path.resolve())
+    ntdll.NtQueryVolumeInformationFile.assert_called_once()
+    kernel32.GetDiskFreeSpaceW.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "fragment,block,unit", [(1024, 4096, 1024), (0, 4096, 4096), (0, 0, None)]
 )
 def test_posix_filesystem_allocation_unit(monkeypatch, tmp_path, fragment, block, unit):
-    path = tmp_path.resolve()
-    statvfs = MagicMock(return_value=MagicMock(f_frsize=fragment, f_bsize=block))
-    with monkeypatch.context() as m:
+    fs = MagicMock(return_value=MagicMock(f_frsize=fragment, f_bsize=block))
+    with (tmp_path / "result").open("a") as dest, monkeypatch.context() as m:
         m.setattr(waygap.sys, "platform", "darwin")
-        m.setattr(waygap.os, "statvfs", statvfs, raising=False)
+        m.setattr(waygap.os, "fstatvfs", fs, raising=False)
         if unit is None:
             with pytest.raises(OSError) as exc:
-                waygap._filesystem_allocation_unit(path)
+                waygap._filesystem_allocation_unit(dest)
             assert exc.value.errno == errno.EIO
         else:
-            assert waygap._filesystem_allocation_unit(path) == unit
-    statvfs.assert_called_once_with(path)
+            assert waygap._filesystem_allocation_unit(dest) == unit
+        fs.assert_called_once_with(dest.fileno())
 
 
 @pytest.mark.parametrize("free", [0, 4096, 8191])
@@ -3015,6 +3146,9 @@ def test_main_case_only_new_files_stop_before_fetch(
     urls = b"https://example.com/a\nhttps://example.com/b\n"
     Path("urls.txt").write_bytes(urls)
     with contextlib.closing(open_db("cache.db")) as conn:
+        waygap.write_meta(
+            conn, {**waygap.expected_meta(TARGET, {}, None), "completed": "1"}
+        )
         insert_urls(conn, [normalize_key("https://example.com/b")])
 
     with (
@@ -5065,6 +5199,9 @@ class TestUnparsableUrls(unittest.TestCase):
         conn = open_db(db_path)
         try:
             insert_urls(conn, [normalize_key("http://a.example/")])
+            waygap.write_meta(
+                conn, {**waygap.expected_meta(TARGET, {}, None), "completed": "1"}
+            )
         finally:
             conn.close()
         return db_path
@@ -5265,6 +5402,37 @@ def test_cache_marked_incomplete_clears_build_time(tmp_path):
         conn.close()
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_cache_initialization_marks_incomplete_once(tmp_path, existing):
+    cache = str(tmp_path / "cache.db")
+    conn = open_db(cache)
+    if existing:
+        write_meta(conn, expected_meta(TARGET, {}, None))
+        waygap.set_completed(conn)
+    conn.executescript("""
+        CREATE TABLE completion_writes (value TEXT);
+        CREATE TRIGGER count_completion AFTER INSERT ON meta WHEN NEW.k = 'completed'
+        BEGIN INSERT INTO completion_writes VALUES (NEW.v); END;
+    """)
+    conn.close()
+
+    # Exercise initialization even if a stale timestamp is present.
+    with (
+        patch.object(waygap, "read_meta", return_value={}),
+        patch.object(waygap, "get_num_pages", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        ensure_archived_db(TARGET, cache, workers=1)
+
+    with sqlite3.connect(cache) as conn:
+        assert conn.execute("SELECT value FROM completion_writes").fetchall() == [
+            ("0",)
+        ]
+        meta = read_meta(conn)
+    assert meta["completed"] == "0"
+    assert "built_at" not in meta
+
+
 @pytest.mark.parametrize("mode", ["pagination", "fallback", "resume"])
 def test_interrupted_cache_has_no_build_time(tmp_path, mode):
     cache = str(tmp_path / "cache.db")
@@ -5298,6 +5466,38 @@ def test_interrupted_cache_has_no_build_time(tmp_path, mode):
         meta = read_meta(conn)
     assert meta["completed"] == "0"
     assert "built_at" not in meta
+
+
+def test_failed_metadata_read_preserves_existing_cache(tmp_path):
+    cache = str(tmp_path / "cache.db")
+    conn = open_db(cache)
+    write_meta(conn, expected_meta(TARGET, {}, None))
+    conn.execute("INSERT INTO archived VALUES ('example.org/page')")
+    conn.execute("INSERT INTO pages_done VALUES (1)")
+    waygap.set_completed(conn)
+    original = read_meta(conn)
+
+    def deny_first_read(action, table, column, database, source):
+        if action == sqlite3.SQLITE_READ and table == "meta":
+            conn.set_authorizer(None)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(deny_first_read)
+    with (
+        patch.object(waygap, "open_db", return_value=conn),
+        patch.object(waygap, "get_num_pages", side_effect=AssertionError) as fetch,
+        pytest.raises(CacheError) as caught,
+    ):
+        ensure_archived_db("https://other.example/", cache, workers=1)
+    assert isinstance(caught.value.__cause__, sqlite3.Error)
+    fetch.assert_not_called()
+    with contextlib.closing(sqlite3.connect(cache)) as saved:
+        assert read_meta(saved) == original
+        assert saved.execute("SELECT key FROM archived").fetchall() == [
+            ("example.org/page",)
+        ]
+        assert saved.execute("SELECT page FROM pages_done").fetchall() == [(1,)]
 
 
 def test_corrupt_cache_raises_contextual_cache_error(tmp_path):
@@ -7057,3 +7257,73 @@ def test_cache_mismatch_profile_options(
         in str(error.value)
     )
     session.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE meta SET v='other.org/*' WHERE k='target_url'",
+        "UPDATE meta SET v='0' WHERE k='completed'",
+        "DELETE FROM meta WHERE k='page_size'",
+        "DROP TABLE pages_done",
+    ],
+)
+def test_matching_rechecks_cache_before_opening_output(
+    tmp_path, completed_cache, change
+):
+    urls = tmp_path / "urls.txt"
+    urls.write_text("https://example.com/a\n", encoding="utf-8")
+    output = tmp_path / "results.txt"
+    output.write_text("previous\n", encoding="utf-8")
+
+    def refresh_after_validation(*args, **kwargs):
+        path = ensure_archived_db(*args, **kwargs)
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(change)
+        return path
+
+    with (
+        patch(
+            "sys.argv",
+            [
+                "waygap",
+                TARGET,
+                "--cache",
+                str(completed_cache),
+                "--input",
+                str(urls),
+                "--output",
+                str(output),
+            ],
+        ),
+        patch("waygap.ensure_archived_db", side_effect=refresh_after_validation),
+    ):
+        assert waygap.main() == 1
+    assert output.read_text(encoding="utf-8") == "previous\n"
+
+
+def test_matching_keeps_snapshot_across_batches(tmp_path, completed_cache):
+    urls = tmp_path / "urls.txt"
+    urls.write_text(f"{_P[0]}\n{_P[1]}\n", encoding="utf-8")
+    output = tmp_path / "results.txt"
+    lookup = waygap.batch_lookup_found
+    with contextlib.closing(sqlite3.connect(completed_cache)) as writer:
+        # WAL lets the writer commit while the scan holds its read transaction.
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+
+        def update_after_first_batch(conn, keys):
+            found = lookup(conn, keys)
+            if keys == [normalize_key(_P[0])]:
+                insert_urls(writer, [normalize_key(_P[1])])
+            return found
+
+        with patch("waygap.batch_lookup_found", side_effect=update_after_first_batch):
+            scan_input_against_db(
+                str(urls),
+                str(completed_cache),
+                output_file=str(output),
+                batch_size=1,
+                target_url=TARGET,
+            )
+        assert count_archived(writer) == 2
+    assert output.read_text(encoding="utf-8").splitlines() == [_P[1]]

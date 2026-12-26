@@ -27,15 +27,19 @@ All of these must pass before a change is complete (CI runs the same commands).
 - `README.md` covers what users do, what they get, and what to do next when
   a run stops. Leave out what the logs and error messages already tell them,
   such as wait times, conditions and message wording.
-- `ARCHITECTURE.md` covers the data flow, the cache schema, rules that span
-  functions, and one-line roles of the key functions; update it when those
-  change. Leave function-level details (signatures, edge cases, log wording,
-  retry counts) to the code, adding docstrings or comments only where the
-  code alone is unclear.
+- `ARCHITECTURE.md` covers the data flow, the cache schema and the roles
+  of key functions. Update existing descriptions when a change makes them
+  inaccurate. Add new material only when needed to understand the design.
+  Limit the flowchart to the main steps and architecturally significant
+  branches. For behavior that spans functions, add an explanation outside
+  the function table only when needed to clarify a design decision or a
+  constraint that future changes must preserve.
+  Leave function-level details (signatures, edge cases, log wording, retry
+  counts) to the code, adding docstrings or comments only where the code
+  alone is unclear.
 - In the `ARCHITECTURE.md` function table, each row is one sentence saying
   what the function is for. Do not add return values, exceptions, conditions
-  ("only when", "on HTTP 400") or lists of cases. Put rules that span
-  functions in their own section, not in the table.
+  ("only when", "on HTTP 400") or lists of cases.
 - Add docstrings or comments only where the code alone is unclear; names
   and type annotations count as code. Examples: reasons and external
   constraints; return values, exceptions and conditions that callers rely

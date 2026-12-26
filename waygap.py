@@ -440,6 +440,21 @@ def _cache_error(
     return cache_error
 
 
+def _check_cache_tables(conn: sqlite3.Connection, path: str) -> None:
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT lower(name) FROM sqlite_master WHERE type='table'"
+        )
+    }
+    missing = {"meta", "archived", "pages_done"} - tables
+    if missing:
+        raise CacheError(
+            f"Cannot use {path} as a cache: missing required tables "
+            f"({', '.join(sorted(missing))}). Use a different --cache path."
+        )
+
+
 def open_db(path: str) -> sqlite3.Connection:
     """Open (and create if needed) the cache database.
 
@@ -457,18 +472,7 @@ def open_db(path: str) -> sqlite3.Connection:
             # page_size only takes effect for a new database before any tables exist.
             conn.execute("PRAGMA page_size=4096;")
         else:
-            tables = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT lower(name) FROM sqlite_master WHERE type='table'"
-                )
-            }
-            missing = {"meta", "archived", "pages_done"} - tables
-            if missing:
-                raise CacheError(
-                    f"Cannot use {path} as a cache: missing required tables "
-                    f"({', '.join(sorted(missing))}). Use a different --cache path."
-                )
+            _check_cache_tables(conn, path)
         conn.execute("PRAGMA journal_mode=DELETE;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA temp_store=MEMORY;")
@@ -526,10 +530,7 @@ def expected_meta(
 
 
 def read_meta(conn: sqlite3.Connection) -> dict[str, str]:
-    try:
-        return {k: v for k, v in conn.execute("SELECT k, v FROM meta;")}
-    except sqlite3.Error:
-        return {}
+    return {k: v for k, v in conn.execute("SELECT k, v FROM meta;")}
 
 
 def write_meta(conn: sqlite3.Connection, values: dict[str, str]) -> None:
@@ -537,6 +538,8 @@ def write_meta(conn: sqlite3.Connection, values: dict[str, str]) -> None:
         conn.executemany(
             "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?);", values.items()
         )
+        if values.get("completed") == "0":
+            conn.execute("DELETE FROM meta WHERE k='built_at';")
 
 
 def is_completed(conn: sqlite3.Connection) -> bool:
@@ -705,6 +708,15 @@ def _strip_header(data: list) -> list:
     return data
 
 
+def _parse_retry_after(raw: str) -> float:
+    value = raw.strip()
+    if value.isascii() and value.isdigit():
+        # Avoid Python's integer digit limit. Overflow becomes infinity,
+        # which both callers reject against the maximum wait.
+        return float(value)
+    return Retry().parse_retry_after(raw)
+
+
 def _cdx_get(
     session: requests.Session,
     api_url: str,
@@ -737,9 +749,9 @@ def _cdx_get(
             shown = "none"
         else:
             try:
-                retry_after = Retry().parse_retry_after(raw)
+                retry_after = _parse_retry_after(raw)
                 shown = raw
-            except InvalidHeader:
+            except (InvalidHeader, ValueError, OverflowError):
                 shown = f"{raw!r}, ignored as invalid"
         if rate_limited > len(CDX_429_PAUSES):
             pauses = ", ".join(f"{p:g}" for p in CDX_429_PAUSES)
@@ -812,8 +824,8 @@ def _wait_after_5xx(
     retry_after: float | None = None
     if raw is not None:
         try:
-            retry_after = Retry().parse_retry_after(raw) or None
-        except InvalidHeader:
+            retry_after = _parse_retry_after(raw) or None
+        except (InvalidHeader, ValueError, OverflowError):
             pass
     status = response.status_code
     longest = CDX_429_PAUSES[-1]
@@ -1191,6 +1203,15 @@ def fetch_resumekey_rows(
         resume_key = new_key
 
 
+def _row_to_key(row: list, key_opts: dict[str, Any] | None) -> str | None:
+    if not isinstance(row, list) or not row:
+        return None
+    original = row[0]
+    if not isinstance(original, str) or not original.strip():
+        return None
+    return _try_normalize_key(original, key_opts, _CDX_ROW_CONTEXT)
+
+
 def _rows_to_keys(rows: Iterable[list], key_opts: dict[str, Any] | None) -> list[str]:
     """Convert CDX data rows (fl=original) into surt keys.
 
@@ -1200,13 +1221,9 @@ def _rows_to_keys(rows: Iterable[list], key_opts: dict[str, Any] | None) -> list
     """
     out: list[str] = []
     for row in rows:
-        if not isinstance(row, list) or not row:
-            continue
-        original = row[0]
-        if isinstance(original, str) and original.strip():
-            key = _try_normalize_key(original, key_opts, _CDX_ROW_CONTEXT)
-            if key is not None:
-                out.append(key)
+        key = _row_to_key(row, key_opts)
+        if key is not None:
+            out.append(key)
     return out
 
 
@@ -1367,12 +1384,9 @@ def _store_resumekey_rows(
             progress.on_response_end = end_response
             try:
                 for row in rows:
-                    if not isinstance(row, list) or not row:
-                        continue
-                    if isinstance(row[0], str) and row[0].strip():
-                        key = _try_normalize_key(row[0], key_opts, _CDX_ROW_CONTEXT)
-                        if key is not None:
-                            batch.append(key)
+                    key = _row_to_key(row, key_opts)
+                    if key is not None:
+                        batch.append(key)
                     if len(batch) >= INSERT_CHUNK_SIZE:
                         flush()
             finally:
@@ -1397,6 +1411,34 @@ def _set_resumekey_completed(
     except sqlite3.Error as error:
         # Resuming from the saved key fetches only the last response again.
         raise _cache_error(cache_file, error, saved_key) from error
+
+
+class _CacheValidation:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        target_url: str,
+        key_opts: dict[str, Any] | None,
+        page_size: int | None,
+    ) -> None:
+        meta = read_meta(conn)
+        expected = expected_meta(target_url, key_opts or {}, page_size)
+        self.columns_ok = archived_columns(conn) == {"key"}
+        completed = self.columns_ok and is_completed(conn)
+        legacy_resumekey = (
+            meta.get("mode") == "resumekey"
+            and meta.get("resumekey_v") != RESUMEKEY_FETCH_VERSION
+        )
+        # The stored page size is required, but only matters for continuing a fetch.
+        if completed and not legacy_resumekey and meta.get("page_size") is not None:
+            expected["page_size"] = meta["page_size"]
+        self.meta = meta
+        self.expected = expected
+        self.params_match = self.columns_ok and all(
+            meta.get(k) == v for k, v in expected.items()
+        )
+        self.reusable = self.params_match and completed and not legacy_resumekey
+        self.refetch_legacy = self.params_match and completed and legacy_resumekey
 
 
 def ensure_archived_db(
@@ -1427,56 +1469,45 @@ def ensure_archived_db(
         logger.info(f"Removing existing cache (--refresh): {cache_file}")
         os.remove(cache_file)
 
-    expected = expected_meta(target_url, key_opts or {}, page_size)
     conn = open_db(cache_file)
     try:
-        meta = read_meta(conn)
-        columns_ok = archived_columns(conn) == {"key"}
-        completed = columns_ok and is_completed(conn)
-        legacy_resumekey = (
-            meta.get("mode") == "resumekey"
-            and meta.get("resumekey_v") != RESUMEKEY_FETCH_VERSION
-        )
-        if completed and not legacy_resumekey and meta.get("page_size") is not None:
-            expected["page_size"] = meta["page_size"]
-        params_match = columns_ok and all(meta.get(k) == v for k, v in expected.items())
-
-        if params_match and completed:
-            if legacy_resumekey:
-                # Completed by an earlier version, which could mark an
-                # incomplete resumeKey fetch as completed.
-                logger.warning(
-                    f"{cache_file} was completed by an earlier version in "
-                    "resumeKey mode and may be missing rows; fetching again"
-                )
-                set_completed(conn, False)
-            else:
-                try:
-                    built_at = datetime.fromisoformat(meta.get("built_at", ""))
-                    if built_at.utcoffset() is None:
-                        built_at = None
-                except (TypeError, ValueError):
+        cache = _CacheValidation(conn, target_url, key_opts, page_size)
+        meta = cache.meta
+        expected = cache.expected
+        if cache.reusable:
+            try:
+                built_at = datetime.fromisoformat(meta.get("built_at", ""))
+                if built_at.utcoffset() is None:
                     built_at = None
-                build_time = (
-                    built_at.astimezone(UTC).isoformat()
-                    if built_at is not None
-                    else "unknown"
-                )
-                refresh_hint = (
-                    " Use --refresh to fetch newer archives."
-                    if built_at is None
-                    or datetime.now(UTC) - built_at >= CACHE_AGE_WARNING
-                    else ""
-                )
-                logger.info(
-                    f"Reusing completed cache: {cache_file} "
-                    f"({count_archived(conn)} URLs; built at: {build_time})."
-                    f"{refresh_hint}"
-                )
-                return cache_file
+            except (TypeError, ValueError):
+                built_at = None
+            build_time = (
+                built_at.astimezone(UTC).isoformat()
+                if built_at is not None
+                else "unknown"
+            )
+            refresh_hint = (
+                " Use --refresh to fetch newer archives."
+                if built_at is None or datetime.now(UTC) - built_at >= CACHE_AGE_WARNING
+                else ""
+            )
+            logger.info(
+                f"Reusing completed cache: {cache_file} "
+                f"({count_archived(conn)} URLs; built at: {build_time})."
+                f"{refresh_hint}"
+            )
+            return cache_file
 
-        if not params_match and (meta or not columns_ok):
-            format_matches = columns_ok and all(
+        if cache.refetch_legacy:
+            # Earlier versions could mark an incomplete resumeKey fetch as completed.
+            logger.warning(
+                f"{cache_file} was completed by an earlier version in "
+                "resumeKey mode and may be missing rows; fetching again"
+            )
+            set_completed(conn, False)
+
+        if not cache.params_match and (meta or not cache.columns_ok):
+            format_matches = cache.columns_ok and all(
                 meta.get(k) == expected[k] for k in ("schema_v", "filter", "fl")
             )
             if not format_matches:
@@ -1502,9 +1533,8 @@ def ensure_archived_db(
                 "Use --refresh to replace it, or --cache to choose another file."
             )
 
-        if not params_match:
+        if not cache.params_match:
             write_meta(conn, {**expected, "completed": "0"})
-            set_completed(conn, False)
 
         # A stopped resumeKey fetch continues from its saved key without
         # asking showNumPages: if pagination had become available, its full
@@ -1512,7 +1542,7 @@ def ensure_archived_db(
         # version is trusted; caches it completed have returned above.
         saved_key = meta.get("resume_key")
         if (
-            params_match
+            cache.params_match
             and meta.get("mode") == "resumekey"
             and meta.get("resumekey_v") == RESUMEKEY_FETCH_VERSION
             and saved_key
@@ -1665,6 +1695,8 @@ def _check_distinct_files(
     output_file: str | None,
     output_archived: str | None,
     cache_file: str | None,
+    *,
+    refresh: bool = False,
 ) -> None:
     files = {
         "--input": input_file,
@@ -1672,6 +1704,19 @@ def _check_distinct_files(
         "--output-archived": output_archived,
         "--cache": cache_file,
     }
+    if cache_file:
+        # Even in DELETE mode, SQLite uses the rollback journal and can
+        # delete an existing WAL when opening an empty database.
+        # Windows trims trailing dots and spaces but preserves 8.3 names.
+        # POSIX follows cache symlinks unless --refresh removes them first.
+        if sys.platform == "win32":
+            cache_path = os.path.abspath(cache_file)
+        elif refresh and os.path.exists(cache_file):
+            cache_path = cache_file
+        else:
+            cache_path = str(Path(cache_file).resolve())
+        files["the --cache rollback journal"] = f"{cache_path}-journal"
+        files["the --cache WAL"] = f"{cache_path}-wal"
     paths = [(flag, Path(path).resolve()) for flag, path in files.items() if path]
     for (left, path), (right, other) in combinations(paths, 2):
         try:
@@ -1760,38 +1805,59 @@ def _remove_probe_file(path: str, created: os.stat_result) -> None:
         os.remove(path)
 
 
-def _filesystem_allocation_unit(path: Path) -> int:
+def _filesystem_allocation_unit(dest: TextIO) -> int:
     if sys.platform == "win32":
         import ctypes
-        from ctypes import wintypes
+        import msvcrt
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        # The volume may be mounted under a directory rather than a drive root.
-        volume = ctypes.create_unicode_buffer(32768)
-        get_volume = kernel32.GetVolumePathNameW
-        get_volume.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        get_volume.restype = wintypes.BOOL
-        if not get_volume(str(path), volume, len(volume)):
-            raise ctypes.WinError(ctypes.get_last_error())
+        class IoStatusBlock(ctypes.Structure):
+            _fields_ = [
+                ("status_or_pointer", ctypes.c_void_p),
+                ("information", ctypes.c_size_t),
+            ]
 
-        get_space = kernel32.GetDiskFreeSpaceW
-        get_space.argtypes = [wintypes.LPCWSTR] + [wintypes.LPDWORD] * 4
-        get_space.restype = wintypes.BOOL
-        sectors, bytes_per_sector, free, total = (wintypes.DWORD() for _ in range(4))
-        if not get_space(
-            volume.value,
-            ctypes.byref(sectors),
-            ctypes.byref(bytes_per_sector),
-            ctypes.byref(free),
-            ctypes.byref(total),
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
-        unit = sectors.value * bytes_per_sector.value
+        class FileFsSizeInformation(ctypes.Structure):
+            _fields_ = [
+                ("total_units", ctypes.c_int64),
+                ("available_units", ctypes.c_int64),
+                ("sectors_per_unit", ctypes.c_uint32),
+                ("bytes_per_sector", ctypes.c_uint32),
+            ]
+
+        # Query the already-open synchronous output handle. GetDiskFreeSpaceW
+        # would additionally require permission to list the volume root.
+        ntdll = ctypes.WinDLL("ntdll")
+        query = ntdll.NtQueryVolumeInformationFile
+        query.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(IoStatusBlock),
+            ctypes.POINTER(FileFsSizeInformation),
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        query.restype = ctypes.c_int32
+        io_status = IoStatusBlock()
+        info = FileFsSizeInformation()
+        status = query(
+            msvcrt.get_osfhandle(dest.fileno()),
+            ctypes.byref(io_status),
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+            3,  # FileFsSizeInformation
+        )
+        if status != 0:
+            win_error = ntdll.RtlNtStatusToDosError
+            win_error.argtypes = [ctypes.c_int32]
+            win_error.restype = ctypes.c_uint32
+            raise ctypes.WinError(win_error(status))
+        unit = info.sectors_per_unit * info.bytes_per_sector
     else:
-        fs = os.statvfs(path)
+        fs = os.fstatvfs(dest.fileno())
         unit = fs.f_frsize or fs.f_bsize
     if unit <= 0:
-        raise OSError(errno.EIO, "Cannot determine filesystem allocation unit", path)
+        raise OSError(
+            errno.EIO, "Cannot determine filesystem allocation unit", dest.name
+        )
     return unit
 
 
@@ -1802,6 +1868,8 @@ def scan_input_against_db(
     output_file: str | None = None,
     output_archived: str | None = None,
     batch_size: int = LOOKUP_BATCH_SIZE,
+    *,
+    target_url: str | None = None,
 ) -> tuple[int, int, int]:
     """Stream the input file against SQLite and write results incrementally.
 
@@ -1820,6 +1888,15 @@ def scan_input_against_db(
     conn.execute("PRAGMA query_only=ON;")
     recovery_message: str | None = None
     try:
+        if target_url is not None:
+            # Pin the validated snapshot across all lookup batches.
+            conn.execute("BEGIN")
+            _check_cache_tables(conn, db_path)
+            if not _CacheValidation(conn, target_url, key_opts, None).reusable:
+                raise CacheError(
+                    f"Cache changed before matching: {db_path}. Run again."
+                )
+
         total_lines = count_input_lines(input_file)
 
         with ExitStack() as files:
@@ -1912,7 +1989,12 @@ def scan_input_against_db(
             for temp, dest in staged:
                 device = os.fstat(dest.fileno()).st_dev
                 parent = Path(dest.name).resolve().parent
-                unit = _filesystem_allocation_unit(parent)
+                try:
+                    unit = _filesystem_allocation_unit(dest)
+                except OSError as error:
+                    raise OutputFileError(
+                        f"Cannot determine filesystem allocation unit for {dest.name}: {error}"
+                    ) from error
                 size = os.fstat(temp.fileno()).st_size
                 # Round each result separately; unused space in one file's last
                 # allocation unit is not available to the other file.
@@ -2130,6 +2212,7 @@ examples:
             args.output_file,
             args.output_archived,
             None if args.no_cache else cache_file,
+            refresh=args.refresh,
         )
 
         for output_file in (args.output_file, args.output_archived):
@@ -2171,6 +2254,7 @@ examples:
             output_file=args.output_file,
             output_archived=args.output_archived,
             batch_size=args.batch_size,
+            target_url=args.target_url,
         )
 
         logger.info(f"Total input URLs: {total_count}")

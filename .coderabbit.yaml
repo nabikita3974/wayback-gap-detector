@@ -76,9 +76,8 @@ reviews:
           If README.md or README_ja.md changes, the other must be updated with
           equivalent content. A change must not add to the READMEs what the
           logs and error messages already tell users (wait times, conditions,
-          message wording). If the data flow, the cache schema, rules that
-          span functions, or the roles of the key functions in waygap.py
-          change, ARCHITECTURE.md must be updated accordingly. A change must
+          message wording). Require an update to ARCHITECTURE.md only when
+          a change makes an existing description inaccurate. A change must
           not add function-level details (signatures, edge cases, log wording,
           retry counts) to ARCHITECTURE.md; leave them to the code, with
           docstrings or comments only where the code alone is unclear.
