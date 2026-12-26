@@ -2907,7 +2907,99 @@ def test_failed_copy_keeps_complete_result(tmp_path, monkeypatch, failure):
     assert saved.read_text() == source.read_text()
 
 
-@pytest.mark.parametrize("free", [0, 30])
+@pytest.mark.parametrize(
+    "outcome", ["success", "one_byte_short", "query_error", "zero_unit"]
+)
+def test_windows_output_volume_without_root_access(tmp_path, monkeypatch, outcome):
+    import ctypes
+    import struct
+    import sys
+
+    source = tmp_path / "urls.txt"
+    source.write_text("https://example.com/a\n", encoding="utf-8")
+    cache = str(tmp_path / "cache.db")
+    open_db(cache).close()
+    dest = tmp_path / "result"
+    dest.write_bytes(b"previous result")
+    handle = (1 << (8 * ctypes.sizeof(ctypes.c_void_p) - 2)) + 5
+    denied = PermissionError("volume root is not listable")
+
+    def get_handle(fd):
+        assert os.path.samestat(os.fstat(fd), dest.stat())
+        return handle
+
+    def query(actual_handle, io_status, info, length, info_class):
+        assert actual_handle == handle and info_class == 3  # FileFsSizeInformation
+        data = struct.pack("=qqII", 100, 50, 0 if outcome == "zero_unit" else 8, 512)
+        assert length == len(data)
+        ctypes.memmove(info, data, len(data))
+        ctypes.cast(io_status, ctypes.POINTER(ctypes.c_size_t))[1] = len(data)
+        return -1073741790 if outcome == "query_error" else 0  # STATUS_ACCESS_DENIED
+
+    ntdll = MagicMock()
+    ntdll.NtQueryVolumeInformationFile.side_effect = query
+    ntdll.RtlNtStatusToDosError.return_value = 5
+    kernel32 = MagicMock()
+
+    def volume_root(name, buffer, length):
+        buffer.value = "C:\\"
+        return 1
+
+    kernel32.GetVolumePathNameW.side_effect = volume_root
+    kernel32.GetDiskFreeSpaceW.return_value = 0
+    with monkeypatch.context() as m:
+        m.setattr(waygap.sys, "platform", "win32")
+        m.setitem(sys.modules, "msvcrt", MagicMock(get_osfhandle=get_handle))
+        m.setattr(
+            ctypes,
+            "WinDLL",
+            lambda name, **kw: {"ntdll": ntdll, "kernel32": kernel32}[name],
+            raising=False,
+        )
+        m.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+        m.setattr(ctypes, "WinError", MagicMock(return_value=denied), raising=False)
+        usage = MagicMock(
+            return_value=MagicMock(free=4095 if outcome == "one_byte_short" else 4096)
+        )
+        m.setattr(waygap.shutil, "disk_usage", usage)
+        if outcome == "success":
+            scan_input_against_db(str(source), cache, output_file=str(dest))
+            assert dest.read_text(encoding="utf-8") == source.read_text(
+                encoding="utf-8"
+            )
+        else:
+            with pytest.raises(waygap.OutputFileError, match="result") as exc:
+                scan_input_against_db(str(source), cache, output_file=str(dest))
+            assert dest.read_bytes() == b"previous result"
+            if outcome == "query_error":
+                assert exc.value.__cause__ is denied
+            if outcome == "one_byte_short":
+                cause = exc.value.__cause__
+                assert isinstance(cause, OSError) and cause.errno == errno.ENOSPC
+        if outcome in {"success", "one_byte_short"}:
+            usage.assert_called_once_with(tmp_path.resolve())
+    ntdll.NtQueryVolumeInformationFile.assert_called_once()
+    kernel32.GetDiskFreeSpaceW.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fragment,block,unit", [(1024, 4096, 1024), (0, 4096, 4096), (0, 0, None)]
+)
+def test_posix_filesystem_allocation_unit(monkeypatch, tmp_path, fragment, block, unit):
+    fs = MagicMock(return_value=MagicMock(f_frsize=fragment, f_bsize=block))
+    with (tmp_path / "result").open("a") as dest, monkeypatch.context() as m:
+        m.setattr(waygap.sys, "platform", "darwin")
+        m.setattr(waygap.os, "fstatvfs", fs, raising=False)
+        if unit is None:
+            with pytest.raises(OSError) as exc:
+                waygap._filesystem_allocation_unit(dest)
+            assert exc.value.errno == errno.EIO
+        else:
+            assert waygap._filesystem_allocation_unit(dest) == unit
+        fs.assert_called_once_with(dest.fileno())
+
+
+@pytest.mark.parametrize("free", [0, 4096, 8191])
 def test_insufficient_space_preserves_both_outputs(tmp_path, free):
     source = tmp_path / "urls.txt"
     source.write_bytes(b"https://example.com/a\nhttps://example.com/b\n")
@@ -2919,8 +3011,12 @@ def test_insufficient_space_preserves_both_outputs(tmp_path, free):
     missing.write_bytes(b"old")
     archived.write_bytes(b"prior")
 
-    # 30 bytes fits either result individually, but not both on the same drive.
-    with patch("waygap.shutil.disk_usage") as usage:
+    # Each separately allocated file needs a block even though both fit in one
+    # block of logical bytes. Check both before truncating either old result.
+    with (
+        patch("waygap._filesystem_allocation_unit", return_value=4096),
+        patch("waygap.shutil.disk_usage") as usage,
+    ):
         usage.return_value.free = free
         with pytest.raises(
             waygap.OutputFileError, match="Not enough disk space"
@@ -2936,6 +3032,35 @@ def test_insufficient_space_preserves_both_outputs(tmp_path, free):
     assert error.value.__cause__.errno == errno.ENOSPC
     assert missing.read_bytes() == b"old"
     assert archived.read_bytes() == b"prior"
+
+
+@pytest.mark.parametrize("size,free", [(0, 0), (4096, 4096), (4097, 8192)])
+def test_exact_allocation_space_accepts_results(tmp_path, size, free):
+    source = tmp_path / "urls.txt"
+    prefix = "https://example.com/"
+    result = (
+        prefix + "a" * (size - len(prefix) - len(os.linesep)) + os.linesep
+        if size
+        else ""
+    )
+    source.write_bytes(result.encode())
+    cache = str(tmp_path / "cache.db")
+    open_db(cache).close()
+    missing = tmp_path / "missing.txt"
+    archived = tmp_path / "archived.txt"
+    missing.write_bytes(b"old")
+    archived.write_bytes(b"prior")
+
+    with (
+        patch("waygap._filesystem_allocation_unit", return_value=4096),
+        patch("waygap.shutil.disk_usage") as usage,
+    ):
+        usage.return_value.free = free
+        scan_input_against_db(
+            str(source), cache, output_file=str(missing), output_archived=str(archived)
+        )
+    assert missing.read_bytes() == result.encode()
+    assert archived.read_bytes() == b""
 
 
 def test_successful_scan_replaces_existing_results(tmp_path):

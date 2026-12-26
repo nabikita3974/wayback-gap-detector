@@ -122,6 +122,9 @@ transaction used for all matching batches, before opening output files.
 
 For regular files, the CLI stages results on disk until matching succeeds
 so that an interruption during matching leaves existing results intact.
+Before truncating any output, it checks each destination filesystem for enough
+free space, rounding each staged result to a whole allocation unit separately.
+This estimate does not reserve space against concurrent writes.
 
 ### Rate limiting and retries
 

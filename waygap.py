@@ -1805,6 +1805,62 @@ def _remove_probe_file(path: str, created: os.stat_result) -> None:
         os.remove(path)
 
 
+def _filesystem_allocation_unit(dest: TextIO) -> int:
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        class IoStatusBlock(ctypes.Structure):
+            _fields_ = [
+                ("status_or_pointer", ctypes.c_void_p),
+                ("information", ctypes.c_size_t),
+            ]
+
+        class FileFsSizeInformation(ctypes.Structure):
+            _fields_ = [
+                ("total_units", ctypes.c_int64),
+                ("available_units", ctypes.c_int64),
+                ("sectors_per_unit", ctypes.c_uint32),
+                ("bytes_per_sector", ctypes.c_uint32),
+            ]
+
+        # Query the already-open synchronous output handle. GetDiskFreeSpaceW
+        # would additionally require permission to list the volume root.
+        ntdll = ctypes.WinDLL("ntdll")
+        query = ntdll.NtQueryVolumeInformationFile
+        query.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(IoStatusBlock),
+            ctypes.POINTER(FileFsSizeInformation),
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        query.restype = ctypes.c_int32
+        io_status = IoStatusBlock()
+        info = FileFsSizeInformation()
+        status = query(
+            msvcrt.get_osfhandle(dest.fileno()),
+            ctypes.byref(io_status),
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+            3,  # FileFsSizeInformation
+        )
+        if status != 0:
+            win_error = ntdll.RtlNtStatusToDosError
+            win_error.argtypes = [ctypes.c_int32]
+            win_error.restype = ctypes.c_uint32
+            raise ctypes.WinError(win_error(status))
+        unit = info.sectors_per_unit * info.bytes_per_sector
+    else:
+        fs = os.fstatvfs(dest.fileno())
+        unit = fs.f_frsize or fs.f_bsize
+    if unit <= 0:
+        raise OSError(
+            errno.EIO, "Cannot determine filesystem allocation unit", dest.name
+        )
+    return unit
+
+
 def scan_input_against_db(
     input_file: str,
     db_path: str,
@@ -1932,13 +1988,19 @@ def scan_input_against_db(
             required: dict[int, int] = {}
             for temp, dest in staged:
                 device = os.fstat(dest.fileno()).st_dev
-                required[device] = (
-                    required.get(device, 0) + os.fstat(temp.fileno()).st_size
-                )
-                if (
-                    required[device]
-                    > shutil.disk_usage(Path(dest.name).resolve().parent).free
-                ):
+                parent = Path(dest.name).resolve().parent
+                try:
+                    unit = _filesystem_allocation_unit(dest)
+                except OSError as error:
+                    raise OutputFileError(
+                        f"Cannot determine filesystem allocation unit for {dest.name}: {error}"
+                    ) from error
+                size = os.fstat(temp.fileno()).st_size
+                # Round each result separately; unused space in one file's last
+                # allocation unit is not available to the other file.
+                allocated = ((size + unit - 1) // unit) * unit
+                required[device] = required.get(device, 0) + allocated
+                if required[device] > shutil.disk_usage(parent).free:
                     raise OutputFileError(
                         f"Not enough disk space to publish results to {dest.name}"
                     ) from OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), dest.name)
