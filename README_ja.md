@@ -186,6 +186,7 @@ Issueやプルリクエストは歓迎します。プルリクエストは1つ�
 - [Yurii201811](https://github.com/Yurii201811)
 - [Moaz-Khur](https://github.com/Moaz-Khur)
 - [CraftCamp1](https://github.com/CraftCamp1)
+- [GodBoii](https://github.com/GodBoii)
 
 ---
 
