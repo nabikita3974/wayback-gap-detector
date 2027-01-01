@@ -8253,6 +8253,8 @@ def test_scope_warning_is_bounded_and_counts_input_rows(tmp_path, caplog):
         waygap.set_completed(conn)
     source = tmp_path / "urls.txt"
     outside = [f"https://outside.example/{n}" for n in range(10)]
+    outside[0] = outside[0].ljust(200, "a")
+    outside[1] = outside[1].ljust(201, "b")
     source.write_text(
         "\n".join(
             [
@@ -8276,7 +8278,10 @@ def test_scope_warning_is_bounded_and_counts_input_rows(tmp_path, caplog):
     ]
     assert len(warnings) == 1
     assert "11 input URLs outside TARGET_URL" in warnings[0]
-    assert all(url in warnings[0] for url in outside[:3])
+    assert repr(outside[0]) in warnings[0]
+    assert repr(outside[1][:200] + "…") in warnings[0]
+    assert outside[1] not in warnings[0]
+    assert outside[2] in warnings[0]
     assert all(url not in warnings[0] for url in outside[3:])
     assert (
         "99999" not in warnings[0]
