@@ -428,6 +428,81 @@ def _try_normalize_key(
         return None
 
 
+def _target_scope(target_url: str | None) -> Callable[[str], bool] | None:
+    """Approximate the documented CDX scope using its lenient surt keys.
+
+    Do not guess the scope of other wildcard forms, or conflate strict local
+    matching settings with the server's query range. CDX path prefixes are
+    not limited to directory boundaries (e.g. /app/* also includes /apps/).
+    """
+    if not target_url:
+        return None
+    target = target_url.strip()
+    domain = target.startswith("*.")
+    prefix = target.endswith("/*") if domain else target.endswith("*")
+    if domain:
+        target = target[2:]
+    if prefix:
+        target = target[:-1]
+    if "*" in target:
+        return None
+    try:
+        target_key = normalize_key(target)
+    except ValueError:
+        return None
+    host, separator, path = target_key.partition(")")
+    if not host or not separator:
+        return None
+    if domain:
+        # The CDX domain range is based on the host, not the path. A colon in
+        # the target host can be a port or IPv6 literal, not a domain label.
+        if ":" in host:
+            return None
+        return lambda key: key.startswith((host + ")/", host + ","))
+    if prefix:
+        if "?" in path:
+            return None
+        return lambda key: key.startswith(target_key)
+    return lambda key: key == target_key
+
+
+# A comma in a nonstandard host can look like a reversed label separator in
+# its SURT key. Only project simple HTTP(S) authorities; normalize the rest.
+_SIMPLE_WEB_AUTHORITY = re.compile(
+    r"https?://[a-z0-9.-]+(?::[0-9]+)?(?:[/?#]|$)", re.I | re.ASCII
+)
+_SURT_WWW_LABEL = re.compile(r",www[0-9]*(?=(?::[0-9]+)?$)")
+
+
+def _outside_target(
+    url: str,
+    key: str,
+    scope: Callable[[str], bool],
+    key_opts: dict[str, Any] | None,
+) -> bool:
+    if not key_opts:
+        return not scope(key)
+    if _SIMPLE_WEB_AUTHORITY.match(url):
+        if key_opts.get("with_scheme"):
+            key = key.partition("://(")[2]
+        if key_opts.get("host_massage") is False and ",www" in key:
+            host, separator, path = key.partition(")")
+            key = _SURT_WWW_LABEL.sub("", host) + separator + path
+        may_reorder = False
+        if key_opts.get("path_lowercase") is False:
+            folded = key.lower()
+            may_reorder = folded != key and "&" in key
+            key = folded
+        # SURT flattens an escaped path '?' and a query delimiter alike. If
+        # folding case could reorder query fields, trust a projected match
+        # only when the scope already matches before that delimiter.
+        if scope(key) and (not may_reorder or scope(key.partition("?")[0])):
+            return False
+    # Recheck ambiguous matches as well as mismatches with CDX's lenient key.
+    lenient = _try_normalize_key(url, None, "while checking target scope")
+    return lenient is not None and not scope(lenient)
+
+
 _CDX_ROW_CONTEXT = "in a CDX row, skipping it"
 
 
@@ -2060,12 +2135,15 @@ def scan_input_against_db(
             total_count = 0
             not_count = 0
             arch_count = 0
+            scope = _target_scope(target_url)
+            outside_count = 0
+            outside_examples: list[str] = []
             # (original line, surt key); the key is None for an unparsable URL,
             # which is reported as unarchived.
             batch: list[tuple[str, str | None]] = []
 
             def _flush() -> None:
-                nonlocal not_count, arch_count
+                nonlocal not_count, arch_count, outside_count
                 if not batch:
                     return
                 key_list = [k for _, k in batch if k is not None]
@@ -2077,6 +2155,17 @@ def scan_input_against_db(
                             arch_f.write(original + "\n")
                     else:
                         not_count += 1
+                        if (
+                            scope is not None
+                            and key is not None
+                            and _outside_target(original, key, scope, key_opts)
+                        ):
+                            outside_count += 1
+                            if len(outside_examples) < 3:
+                                example = original[:200] + (
+                                    "…" if len(original) > 200 else ""
+                                )
+                                outside_examples.append(repr(example))
                         if out_f is not None:
                             out_f.write(original + "\n")
                 batch.clear()
@@ -2101,6 +2190,15 @@ def scan_input_against_db(
                             _flush()
                         bar.update(1)
                     _flush()
+                    if outside_count:
+                        logger.warning(
+                            "%d input URL%s outside TARGET_URL (examples: %s). "
+                            "These URLs may be reported as unarchived even if archived. "
+                            "Check them separately with a matching target.",
+                            outside_count,
+                            "" if outside_count == 1 else "s",
+                            ", ".join(outside_examples),
+                        )
             # Flush both results before measuring free space. Truncating a sparse
             # file or a shared extent may release less than its logical size.
             for temp, _ in staged:

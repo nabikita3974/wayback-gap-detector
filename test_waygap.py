@@ -8141,3 +8141,298 @@ def test_matching_keeps_snapshot_across_batches(tmp_path, completed_cache):
             )
         assert count_archived(writer) == 2
     assert output.read_text(encoding="utf-8").splitlines() == [_P[1]]
+
+
+@pytest.mark.parametrize(
+    ("target", "in_scope", "outside"),
+    [
+        (
+            "https://example.com/*",
+            ["http://www2.example.com/a", "HTTPS://EXAMPLE.COM/B"],
+            [
+                "https://sub.example.com/a",
+                "https://example.com.evil/a",
+                "https://other.example/a",
+            ],
+        ),
+        (
+            "https://example.com/blog/*",
+            [
+                "https://example.com/Blog/post",
+                "http://example.com/blog/",
+                "https://example.com/blog/?x=1",
+                "https://example.com/blog-old/post",
+            ],
+            [
+                "https://example.com/else",
+                "https://sub.example.com/blog/post",
+            ],
+        ),
+        (
+            "example.com*",
+            ["http://example.com/", "https://www2.example.com/path?x=1"],
+            ["https://sub.example.com/", "https://example.com.evil/"],
+        ),
+        (
+            "example.com/blog*",
+            ["https://example.com/Blog", "http://www.example.com/blogger"],
+            ["https://sub.example.com/blog", "https://example.com/blob"],
+        ),
+        (
+            "https://example.com:8080/*",
+            ["http://example.com:8080/", "https://www2.example.com:8080/path"],
+            ["https://example.com:8081/path", "https://example.com/path"],
+        ),
+        (
+            "*.example.com",
+            ["https://example.com/", "https://deep.sub.example.com/path"],
+            ["https://example.com.evil/", "https://notexample.com/"],
+        ),
+        (
+            "https://example.com/page?b=2&a=1",
+            ["http://www.example.com/PAGE?A=1&B=2#fragment"],
+            ["https://example.com/page?b=3&a=1", "https://example.com/other"],
+        ),
+    ],
+)
+def test_matching_warns_for_urls_outside_target_without_changing_results(
+    tmp_path, caplog, target, in_scope, outside
+):
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, {}, None), "mode": "pagination"})
+        # Even a key outside the nominal target has already been accounted for.
+        insert_urls(conn, [normalize_key(in_scope[0]), normalize_key(outside[0])])
+        waygap.set_completed(conn)
+    source, missing, archived = (
+        tmp_path / name for name in ("urls.txt", "missing.txt", "archived.txt")
+    )
+    urls = [in_scope[0], outside[0], *in_scope[1:], *outside[1:]]
+    source.write_text("\n".join(urls) + "\n", encoding="utf-8")
+    with patch(
+        "requests.Session", side_effect=AssertionError("No CDX request expected")
+    ):
+        counts = scan_input_against_db(
+            str(source),
+            cache,
+            output_file=str(missing),
+            output_archived=str(archived),
+            target_url=target,
+            batch_size=1,
+        )
+    assert counts == (len(urls), len(urls) - 2, 2)
+    assert archived.read_text(encoding="utf-8").splitlines() == urls[:2]
+    assert missing.read_text(encoding="utf-8").splitlines() == urls[2:]
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "outside TARGET_URL" in record.message
+    ]
+    assert len(warnings) == 1
+    n = len(outside) - 1
+    assert f"{n} input URL{'s' if n != 1 else ''} outside TARGET_URL" in warnings[0]
+    assert all(url in warnings[0] for url in outside[1:])
+    assert all(url not in warnings[0] for url in [*in_scope, outside[0]])
+
+
+def test_scope_warning_is_bounded_and_counts_input_rows(tmp_path, caplog):
+    target = "example.com/*"
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, {}, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    outside = [f"https://outside.example/{n}" for n in range(10)]
+    source.write_text(
+        "\n".join(
+            [
+                "https://example.com/a",
+                *outside,
+                outside[0],
+                "",
+                "https://example.com:99999/b",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert scan_input_against_db(
+        str(source), cache, target_url=target, batch_size=2
+    ) == (13, 13, 0)
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "outside TARGET_URL" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "11 input URLs outside TARGET_URL" in warnings[0]
+    assert all(url in warnings[0] for url in outside[:3])
+    assert all(url not in warnings[0] for url in outside[3:])
+    assert (
+        "99999" not in warnings[0]
+    )  # Unparseable inputs already have their own warning.
+
+
+def test_scope_uses_cdx_normalization_even_with_strict_lookup_keys(tmp_path, caplog):
+    target = "https://example.com/Blog/*"
+    opts = build_key_opts(False, False, False)
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, opts, None), "mode": "pagination"})
+        insert_urls(conn, [normalize_key("https://example.com/Blog/x", opts)])
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text(
+        "http://www.example.com/blog/X\nhttps://example.com/Blog/x\nhttps://example.com/beyond\n",
+        encoding="utf-8",
+    )
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        3,
+        2,
+        1,
+    )
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "outside TARGET_URL" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "1 input URL outside TARGET_URL" in warnings[0]
+    assert "https://example.com/beyond" in warnings[0]
+    assert "www.example.com" not in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "target", ["www.python.org/about/app*", "www.python.org/about/app/*"]
+)
+def test_cdx_path_prefix_is_not_a_directory_boundary(tmp_path, caplog, target):
+    opts = build_key_opts(False, False, False)
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, opts, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    outside = "https://www.python.org/elsewhere"
+    source.write_text(
+        f"http://www.python.org:80/about/apps/\n{outside}\n", encoding="utf-8"
+    )
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        2,
+        2,
+        0,
+    )
+    assert "1 input URL outside TARGET_URL" in caplog.text
+    assert outside in caplog.text and "about/apps/" not in caplog.text
+
+
+@pytest.mark.parametrize("query", ["X=Y", "B=1&a=2"])
+def test_strict_scope_reuses_clearly_matching_keys_and_skips_hits(
+    tmp_path, caplog, monkeypatch, query
+):
+    opts = build_key_opts(False, False, False)
+    target = "https://example.com:8080/blog/*"
+    inside = f"HTTP://WWW2.Example.com:8080/BLOGGER/POST?{query}"
+    archived = "http://elsewhere.example/archived"
+    outside = "https://example.com/Blog/other"
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, opts, None), "mode": "pagination"})
+        insert_urls(conn, [normalize_key(archived, opts)])
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text(f"{inside}\n{archived}\n{outside}\n", encoding="utf-8")
+    lenient = []
+
+    def record(url, key_opts=None):
+        if not key_opts:
+            lenient.append(url)
+        return normalize_key(url, key_opts)
+
+    monkeypatch.setattr(waygap, "normalize_key", record)
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        3,
+        2,
+        1,
+    )
+    assert inside not in lenient
+    assert archived not in lenient
+    assert outside in lenient
+    assert "1 input URL outside TARGET_URL" in caplog.text
+    assert outside in caplog.text and archived not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "outside"),
+    [
+        (
+            "https://example.com/page?a=z&b=z",
+            "http://www.example.com/PAGE?B=Z&a=z",
+            False,
+        ),
+        ("https://example.com/*", "https://example,www.com/x", True),
+        ("https://example.com/*", "https://example%252Cwww.com/x", True),
+    ],
+    ids=["query-order", "literal-host-comma", "escaped-host-comma"],
+)
+def test_strict_scope_falls_back_for_ambiguous_keys(
+    tmp_path, caplog, target, url, outside
+):
+    opts = build_key_opts(False, False, False)
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, opts, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text(url + "\n", encoding="utf-8")
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        1,
+        1,
+        0,
+    )
+    assert ("1 input URL outside TARGET_URL" in caplog.text) is outside
+
+
+@pytest.mark.parametrize("ignore_protocol", [True, False])
+@pytest.mark.parametrize("ignore_www", [True, False])
+@pytest.mark.parametrize("ignore_case", [True, False])
+def test_exact_scope_distinguishes_encoded_path_question_from_sorted_query(
+    tmp_path, caplog, ignore_protocol, ignore_www, ignore_case
+):
+    target = "https://example.com/blog%3Fb=1&a=2"
+    outside = "https://example.com/blog?B=1&a=2"
+    opts = build_key_opts(ignore_protocol, ignore_www, ignore_case)
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, opts, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text(f"{target}\n{outside}\n", encoding="utf-8")
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        2,
+        2,
+        0,
+    )
+    assert "1 input URL outside TARGET_URL" in caplog.text
+    assert outside in caplog.text
+
+    with contextlib.closing(open_db(cache)) as conn:
+        insert_urls(conn, [normalize_key(outside, opts)])
+    caplog.clear()
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        2,
+        1,
+        1,
+    )
+    assert "outside TARGET_URL" not in caplog.text
+
+
+def test_scope_warning_skips_unknown_wildcard_pattern(tmp_path, caplog):
+    target = "https://example.com/*/path"
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, {}, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text("https://other.example/a\n", encoding="utf-8")
+    assert scan_input_against_db(str(source), cache, target_url=target) == (1, 1, 0)
+    assert "outside TARGET_URL" not in caplog.text
