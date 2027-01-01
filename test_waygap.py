@@ -8193,6 +8193,16 @@ def test_matching_keeps_snapshot_across_batches(tmp_path, completed_cache):
             ["http://www.example.com/PAGE?A=1&B=2#fragment"],
             ["https://example.com/page?b=3&a=1", "https://example.com/other"],
         ),
+        (
+            "https://example.com/search?q=*",
+            ["https://example.com/search?q=one", "https://example.com/search?Q=two"],
+            ["https://example.com/search?qx=one", "https://example.com/search?x=two"],
+        ),
+        (
+            "https://example.com/search?q=py*",
+            ["https://example.com/search?q=py", "https://example.com/search?q=Python"],
+            ["https://example.com/search?q=abc", "https://example.com/search?q=perl"],
+        ),
     ],
 )
 def test_matching_warns_for_urls_outside_target_without_changing_results(
@@ -8369,10 +8379,26 @@ def test_strict_scope_reuses_clearly_matching_keys_and_skips_hits(
             "http://www.example.com/PAGE?B=Z&a=z",
             False,
         ),
+        (
+            "https://example.com/search?q=py*",
+            "https://example.com/search?Q=Python&a=1",
+            True,
+        ),
+        (
+            "https://example.com/search?q=py*",
+            "https://example.com/search?Z=1&q=Python",
+            False,
+        ),
         ("https://example.com/*", "https://example,www.com/x", True),
         ("https://example.com/*", "https://example%252Cwww.com/x", True),
     ],
-    ids=["query-order", "literal-host-comma", "escaped-host-comma"],
+    ids=[
+        "query-order",
+        "query-prefix-outside",
+        "query-prefix-inside",
+        "literal-host-comma",
+        "escaped-host-comma",
+    ],
 )
 def test_strict_scope_falls_back_for_ambiguous_keys(
     tmp_path, caplog, target, url, outside

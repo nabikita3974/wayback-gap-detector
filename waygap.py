@@ -450,7 +450,7 @@ def _target_scope(target_url: str | None) -> Callable[[str], bool] | None:
         target_key = normalize_key(target)
     except ValueError:
         return None
-    host, separator, path = target_key.partition(")")
+    host, separator, _ = target_key.partition(")")
     if not host or not separator:
         return None
     if domain:
@@ -460,8 +460,6 @@ def _target_scope(target_url: str | None) -> Callable[[str], bool] | None:
             return None
         return lambda key: key.startswith((host + ")/", host + ","))
     if prefix:
-        if "?" in path:
-            return None
         return lambda key: key.startswith(target_key)
     return lambda key: key == target_key
 
