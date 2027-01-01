@@ -8196,11 +8196,19 @@ def test_matching_keeps_snapshot_across_batches(tmp_path, completed_cache):
         (
             "https://example.com/search?q=*",
             ["https://example.com/search?q=one", "https://example.com/search?Q=two"],
-            ["https://example.com/search?qx=one", "https://example.com/search?x=two"],
+            [
+                "https://example.com/search?x=one",
+                "https://example.com/search?qx=one",
+                "https://example.com/search?x=two",
+            ],
         ),
         (
             "https://example.com/search?q=py*",
-            ["https://example.com/search?q=py", "https://example.com/search?q=Python"],
+            [
+                "https://example.com/search?q=pycon",
+                "https://example.com/search?q=py",
+                "https://example.com/search?q=Python",
+            ],
             ["https://example.com/search?q=abc", "https://example.com/search?q=perl"],
         ),
     ],
