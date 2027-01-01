@@ -79,7 +79,7 @@ must be fetched again because they may be incomplete.
 | `build_key_opts` | surt options for a run |
 | `key_profile` | Stable fingerprint for cache identity |
 | `normalize_key` | Converts a URL to a surt key |
-| `_try_normalize_key` | Wraps `normalize_key` for every caller to handle URLs that surt cannot parse |
+| `_try_normalize_key` | Wraps `normalize_key` to handle URLs that surt cannot parse |
 | `canonicalize_nodns` | Copy of `surt.GoogleURLCanonicalizer.canonicalize` that never sends DNS queries, so key generation stays offline |
 
 ### CDX API layer

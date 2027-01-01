@@ -8193,6 +8193,24 @@ def test_matching_keeps_snapshot_across_batches(tmp_path, completed_cache):
             ["http://www.example.com/PAGE?A=1&B=2#fragment"],
             ["https://example.com/page?b=3&a=1", "https://example.com/other"],
         ),
+        (
+            "https://example.com/search?q=*",
+            ["https://example.com/search?q=one", "https://example.com/search?Q=two"],
+            [
+                "https://example.com/search?x=one",
+                "https://example.com/search?qx=one",
+                "https://example.com/search?x=two",
+            ],
+        ),
+        (
+            "https://example.com/search?q=py*",
+            [
+                "https://example.com/search?q=pycon",
+                "https://example.com/search?q=py",
+                "https://example.com/search?q=Python",
+            ],
+            ["https://example.com/search?q=abc", "https://example.com/search?q=perl"],
+        ),
     ],
 )
 def test_matching_warns_for_urls_outside_target_without_changing_results(
@@ -8243,6 +8261,8 @@ def test_scope_warning_is_bounded_and_counts_input_rows(tmp_path, caplog):
         waygap.set_completed(conn)
     source = tmp_path / "urls.txt"
     outside = [f"https://outside.example/{n}" for n in range(10)]
+    outside[0] = outside[0].ljust(200, "a")
+    outside[1] = outside[1].ljust(201, "b")
     source.write_text(
         "\n".join(
             [
@@ -8266,7 +8286,10 @@ def test_scope_warning_is_bounded_and_counts_input_rows(tmp_path, caplog):
     ]
     assert len(warnings) == 1
     assert "11 input URLs outside TARGET_URL" in warnings[0]
-    assert all(url in warnings[0] for url in outside[:3])
+    assert repr(outside[0]) in warnings[0]
+    assert repr(outside[1][:200] + "…") in warnings[0]
+    assert outside[1] not in warnings[0]
+    assert outside[2] in warnings[0]
     assert all(url not in warnings[0] for url in outside[3:])
     assert (
         "99999" not in warnings[0]
@@ -8369,10 +8392,26 @@ def test_strict_scope_reuses_clearly_matching_keys_and_skips_hits(
             "http://www.example.com/PAGE?B=Z&a=z",
             False,
         ),
+        (
+            "https://example.com/search?q=py*",
+            "https://example.com/search?Q=Python&a=1",
+            True,
+        ),
+        (
+            "https://example.com/search?q=py*",
+            "https://example.com/search?Z=1&q=Python",
+            False,
+        ),
         ("https://example.com/*", "https://example,www.com/x", True),
         ("https://example.com/*", "https://example%252Cwww.com/x", True),
     ],
-    ids=["query-order", "literal-host-comma", "escaped-host-comma"],
+    ids=[
+        "query-order",
+        "query-prefix-outside",
+        "query-prefix-inside",
+        "literal-host-comma",
+        "escaped-host-comma",
+    ],
 )
 def test_strict_scope_falls_back_for_ambiguous_keys(
     tmp_path, caplog, target, url, outside
